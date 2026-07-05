@@ -528,6 +528,9 @@ exports.getPpicDashboardData = async (req, res) => {
         const aggregatedOrders = orders.map(order => {
             const productMap = {};
             order.OrderItems.forEach(item => {
+                // Skip items whose product was deleted; otherwise a single orphaned
+                // OrderItem throws and takes down the entire PPIC dashboard for everyone.
+                if (!item.Product) return;
                 const productName = item.Product.name;
                 const quantity = item.satuan === 'L' ?
                     item.quantity * (item.Product.density || 1) :
@@ -696,12 +699,11 @@ exports.getPpicDashboardData = async (req, res) => {
             path: '/dashboard/ppic',
             complainItems,
             productChecks,
-            users,
             messages: req.flash() // Add flash messages to the template data
         });
     } catch (error) {
         console.error('Error fetching dashboard data:', error);
-        res.status(400).send(error);
+        res.status(500).send('Unable to load the dashboard right now. Please try again.');
     }
 };
 

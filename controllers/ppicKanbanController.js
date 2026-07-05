@@ -65,7 +65,9 @@ exports.deleteKanbanCard = async (req, res) => {
     const { type, id } = req.params;
     const numericId = parseInt(id, 10);
 
-    if (!DELETERS[type]) {
+    // Own-property check: bracket access alone also matches inherited members like
+    // "constructor"/"toString", which would pass the guard and falsely report success.
+    if (!Object.prototype.hasOwnProperty.call(DELETERS, type)) {
         return res.status(400).json({ success: false, message: 'Tipe kartu tidak dikenal.' });
     }
     if (!Number.isInteger(numericId) || numericId <= 0) {

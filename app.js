@@ -126,38 +126,52 @@ app.use(express.static(path.join(__dirname, 'public')));
 app.use('/uploads', express.static('uploads'));
 app.use('/socket.io', express.static(path.join(__dirname, 'node_modules/socket.io/client-dist')));
 
-// SSE endpoint for notifications
+// SSE endpoint for notifications. Authenticated so a client only receives the
+// notifications meant for its role — previously this was an open, unauthenticated
+// firehose that streamed every business event to every connected browser.
+const jwt = require('jsonwebtoken');
+const { NotificationHub } = require('./utils/notificationHub');
+const notificationHub = new NotificationHub();
+
 app.get('/notifications', (req, res) => {
+    const token = req.cookies.token;
+    if (!token) return res.status(401).end();
+    let user;
+    try {
+        user = jwt.verify(token, process.env.JWT_SECRET);
+    } catch {
+        return res.status(401).end();
+    }
+
     res.setHeader('Content-Type', 'text/event-stream');
     res.setHeader('Cache-Control', 'no-cache');
     res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no'); // don't let a reverse proxy buffer the stream
     res.flushHeaders();
+    res.write('retry: 5000\n\n'); // hint the browser to reconnect after 5s if dropped
 
-    // Send a ping every 30 seconds to keep the connection alive
+    const clientId = notificationHub.addClient(res, { role: user.role, userId: user.id });
+
+    // Keep-alive ping; if the write fails the connection is gone, so clean up.
     const pingInterval = setInterval(() => {
-        res.write('event: ping\ndata: ping\n\n');
+        try {
+            res.write('event: ping\ndata: ping\n\n');
+        } catch {
+            clearInterval(pingInterval);
+            notificationHub.removeClient(clientId);
+        }
     }, 30000);
 
-    // Store the response object to send notifications
-    const clientId = Date.now();
-    app.locals.sseClients = app.locals.sseClients || new Map();
-    app.locals.sseClients.set(clientId, res);
-
-    // Clean up on client disconnect
     req.on('close', () => {
         clearInterval(pingInterval);
-        app.locals.sseClients.delete(clientId);
+        notificationHub.removeClient(clientId);
     });
 });
 
-// Helper function to send notifications to all connected clients
-app.locals.sendNotification = (data) => {
-    if (app.locals.sseClients) {
-        app.locals.sseClients.forEach(client => {
-            client.write(`data: ${JSON.stringify(data)}\n\n`);
-        });
-    }
-};
+// Send a notification. Routes by data.type to the roles that consume it (see
+// utils/notificationHub.js). Callers may pass { roles, userId } to target explicitly.
+app.locals.sendNotification = (data, options) => notificationHub.send(data, options);
+app.locals.notificationHub = notificationHub;
 
 // View engine
 app.set('view engine', 'ejs');

@@ -79,7 +79,7 @@
                             <% historyList.forEach(request => { %>
                                 <tr>
                                     <td data-label="Request ID"><span class="cell-strong">#<%= request.id %></span></td>
-                                    <td data-label="SO Number">#<%= request.sonumber %></td>
+                                    <td data-label="SO Number"><%= request.Order && request.Order.sonumber ? '#' + request.Order.sonumber : '-' %></td>
                                     <td data-label="Product"><%= request.product %></td>
                                     <td data-label="Quantity (Kg)" class="text-end num"><%= request.quantity %></td>
                                     <td data-label="Status"><span class="status-badge <%= sb(request.status) %>"><%= request.status %></span></td>

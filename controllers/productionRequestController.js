@@ -45,20 +45,32 @@ exports.requestProductionForm = async (req, res) => {
 exports.getRawMaterials = async (req, res) => {
     const { productId, quantity } = req.query;
 
+    // Validate inputs up front so a missing/malformed query returns a clean 400
+    // instead of a 500 (undefined WHERE value) or NaN quantities in the JSON.
+    const pid = parseInt(productId, 10);
+    const qty = parseFloat(quantity);
+    if (!Number.isInteger(pid) || pid <= 0) {
+        return res.status(400).json({ error: 'A valid productId is required' });
+    }
+    if (isNaN(qty) || qty <= 0) {
+        return res.status(400).json({ error: 'A valid quantity is required' });
+    }
+
     try {
         const productFormulas = await ProductFormula.findAll({
-            where: { productId },
+            where: { productId: pid },
             include: [RawMaterial]
         });
 
-        const rawMaterials = productFormulas.map(formula => {
-            const requiredQuantity = (formula.percentage / 100) * quantity;
-            return {
+        const rawMaterials = productFormulas
+            // Skip formula rows whose raw material was deleted (orphaned FK) so one
+            // bad row can't 500 the whole lookup.
+            .filter(formula => formula.RawMaterial)
+            .map(formula => ({
                 name: formula.RawMaterial.name,
-                quantity: requiredQuantity,
+                quantity: (formula.percentage / 100) * qty,
                 stock: formula.RawMaterial.stock
-            };
-        });
+            }));
 
         res.json({ rawMaterials });
     } catch (error) {
@@ -398,16 +410,22 @@ exports.requestProduction = async (req, res) => {
 
         await transaction.commit();
 
-        // Send notification for new production request
-    req.app.locals.sendNotification({
-        type: 'newProductionRequest',
-        productName: selectedProduct.name,
-        quantity: quantity,
-        unit: unit,
-        status: 'Pending',
-        audio: 'production.mp3'
-    });
-    
+        // Send notification for new production request. Wrapped so a post-commit
+        // notification failure can't reach the outer catch and roll back a finished
+        // transaction (which would throw and leave the request hanging).
+        try {
+            req.app.locals.sendNotification({
+                type: 'newProductionRequest',
+                productName: selectedProduct.name,
+                quantity: quantity,
+                unit: unit,
+                status: 'Pending',
+                audio: 'production.mp3'
+            });
+        } catch (notifyErr) {
+            console.error('Production request committed but notification failed:', notifyErr);
+        }
+
         res.redirect('/dashboard/ppic');
     } catch (error) {
         console.error('Error creating production request:', error);
@@ -922,6 +940,9 @@ exports.renderRequestProductionPage = async (req, res) => {
             return res.status(404).send({ error: 'Order not found' });
         }
 
+        // Drop items whose product was deleted so the loops below can't 500 the page.
+        order.OrderItems = (order.OrderItems || []).filter(item => item.Product);
+
         const productsMap = {};
 
         // First pass: Calculate needed quantities for each product
@@ -997,7 +1018,10 @@ exports.renderRequestProductionPage = async (req, res) => {
                 include: [RawMaterial]
             });
 
-            product.rawMaterials = productFormulas.map(formula => {
+            product.rawMaterials = productFormulas
+                // Skip formula rows whose raw material was deleted (orphaned FK).
+                .filter(formula => formula.RawMaterial)
+                .map(formula => {
                 const rawMaterialId = formula.rawMaterialId;
                 const rawMaterialQuantity = formula.percentage / 100 * product.neededQuantity;
                 const remainingStock = formula.RawMaterial.stock;
@@ -1091,6 +1115,21 @@ exports.createProductionRequest = async (req, res) => {
         }
 
         const productionQuantity = parseFloat(quantity);
+        if (isNaN(productionQuantity) || productionQuantity <= 0) {
+            await transaction.rollback();
+            return res.status(400).send('Invalid quantity: must be a positive number.');
+        }
+
+        // Idempotency guard: a double-click, page refresh, or re-POST resubmits the same
+        // prodreqnumber. Without this, a second submit creates a duplicate request and
+        // deducts raw-material + packaging stock a second time for one real production.
+        if (prodreqnumber) {
+            const duplicate = await ProductionRequest.findOne({ where: { prodreqnumber }, transaction });
+            if (duplicate) {
+                await transaction.rollback();
+                return res.status(409).send('This production request has already been submitted.');
+            }
+        }
 
         // Get product formulas
         const productFormulas = await ProductFormula.findAll({
@@ -1098,20 +1137,36 @@ exports.createProductionRequest = async (req, res) => {
         });
 
         const rawMaterialsData = [];
+        const shortages = [];
 
         // Process raw materials for this product
         for (const formula of productFormulas) {
             const rawMaterial = await RawMaterial.findByPk(formula.rawMaterialId);
+            // Formula referencing a deleted raw material would otherwise crash below.
+            if (!rawMaterial) {
+                await transaction.rollback();
+                return res.status(400).send("This product's formula references a raw material that no longer exists. Please fix the formula before requesting production.");
+            }
             const rawMaterialQuantity = (formula.percentage / 100) * productionQuantity;
 
             // Log raw material availability for debugging
             console.log(`Raw material ${rawMaterial.name} for ${productName}: needed=${rawMaterialQuantity}, available=${rawMaterial.stock}`);
-            
-            // Add raw material data regardless of availability
+
+            // Stock can never go negative (adjustStock throws), so a shortfall here would
+            // otherwise surface as an opaque 500. Collect shortages for a clear 400 instead.
+            if (rawMaterial.stock < rawMaterialQuantity) {
+                shortages.push(`${rawMaterial.name} (need ${rawMaterialQuantity}, have ${rawMaterial.stock})`);
+            }
+
             rawMaterialsData.push({
                 rawMaterialId: rawMaterial.id,
                 quantity: rawMaterialQuantity,
             });
+        }
+
+        if (shortages.length > 0) {
+            await transaction.rollback();
+            return res.status(400).send('Insufficient raw material stock for: ' + shortages.join('; '));
         }
         
         // Create production request
@@ -1281,14 +1336,21 @@ exports.createProductionRequest = async (req, res) => {
 
         // Notify only after everything succeeded and committed (previously this fired
         // before the request was even created, so failed/rolled-back requests still notified).
-        req.app.locals.sendNotification({
-            type: 'newProductionRequest',
-            productName: productName,
-            quantity: quantity,
-            prodreqnumber: prodreqnumber,
-            status: 'Pending',
-            audio: 'production.mp3'
-        });
+        // Wrapped in its own try/catch: the transaction is already committed, so a
+        // notification failure must NOT fall into the outer catch and roll back a
+        // finished transaction (which would throw and leave the request hanging).
+        try {
+            req.app.locals.sendNotification({
+                type: 'newProductionRequest',
+                productName: productName,
+                quantity: quantity,
+                prodreqnumber: prodreqnumber,
+                status: 'Pending',
+                audio: 'production.mp3'
+            });
+        } catch (notifyErr) {
+            console.error('Production request committed but notification failed:', notifyErr);
+        }
 
         res.redirect('/dashboard/ppic');
     } catch (error) {
@@ -1331,6 +1393,9 @@ exports.viewProductionRequest = async (req, res) => {
         if (order) {
             // Aggregate packaging details by product
             order.OrderItems.forEach(item => {
+                // Product/Packaging are optional includes; skip orphaned items rather
+                // than throwing a 500 for the whole view.
+                if (!item.Product) return;
                 const productName = item.Product.name;
 
                 if (!productPackagingMap.has(productName)) {
@@ -1338,8 +1403,8 @@ exports.viewProductionRequest = async (req, res) => {
                 }
 
                 productPackagingMap.get(productName).push({
-                    packaging: item.Packaging.name,
-                    volume: item.Packaging.volume,
+                    packaging: item.Packaging ? item.Packaging.name : '(no packaging)',
+                    volume: item.Packaging ? item.Packaging.volume : null,
                     quantity: item.quantity,
                     unit: item.unit
                 });
@@ -1557,13 +1622,13 @@ exports.getCompletedProductionRequests = async (req, res) => {
                 },
                 {
                     model: Order,
-                    attributes: ['id', 'customerName', 'createdAt']
+                    attributes: ['id', 'customerName', 'createdAt', 'sonumber']
                 }
             ]
         });
         const userRole = req.user.role;
         // Render the history page with the fetched data
-        res.render('ppic/productionRequestHistory', { 
+        res.render('ppic/productionRequestHistory', {
             completedRequests, 
             userRole,
             path: '/production/productionRequest/history'
