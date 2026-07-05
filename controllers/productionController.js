@@ -52,12 +52,14 @@ exports.getScheduleProductionForm = async (req, res) => {
             product,
             userRole,
             deadlineDate, // Pass the deadlineDate from Order
-            rawMaterials: productionRequest.ProductionRequestRawMaterials.map(prrm => ({
-                id: prrm.RawMaterial.id,
-                name: prrm.RawMaterial.name,
-                stock: prrm.RawMaterial.stock,
-                requestedQuantity: prrm.quantity
-            })),
+            rawMaterials: (productionRequest.ProductionRequestRawMaterials || [])
+                .filter(prrm => prrm.RawMaterial) // skip rows whose raw material was deleted
+                .map(prrm => ({
+                    id: prrm.RawMaterial.id,
+                    name: prrm.RawMaterial.name,
+                    stock: prrm.RawMaterial.stock,
+                    requestedQuantity: prrm.quantity
+                })),
             tanks: await Tank.findAll(),
             error: null,
             path: '/production/schedule'
@@ -133,6 +135,26 @@ exports.scheduleProduction = async (req, res) => {
             });
         }
 
+        // Validate production quantity: without this, an omitted quantity becomes NaN,
+        // which silently bypasses every capacity check below and persists an invalid batch.
+        const productionQuantity = parseFloat(quantity);
+        if (isNaN(productionQuantity) || productionQuantity <= 0) {
+            await transaction.rollback();
+            return res.status(400).render('production/schedule', {
+                error: 'Please enter a valid production quantity',
+                productionRequest,
+                rawMaterials: productionRequest.ProductionRequestRawMaterials,
+                tanks: await Tank.findAll(),
+                userRole: req.user.role,
+                deadlineDate: productionRequest.Order ? productionRequest.Order.deadline : null,
+                product,
+                path: '/production/schedule'
+            });
+        }
+
+        // stirSequences is indexed per tank below; normalize so a missing value can't throw.
+        const stirSeq = Array.isArray(stirSequences) ? stirSequences : (stirSequences != null ? [stirSequences] : []);
+
         // Prepare tank data
         const tanks = await Tank.findAll({
             where: {
@@ -146,7 +168,7 @@ exports.scheduleProduction = async (req, res) => {
         const productionSplits = [];
 
         tanks.forEach((tank, index) => {
-            const stirCount = parseInt(stirSequences[index]) || 1;
+            const stirCount = parseInt(stirSeq[index]) || 1;
             const tankCapacity = tank.volume * stirCount;
             totalProductionCapacity += tankCapacity;
             
@@ -160,7 +182,7 @@ exports.scheduleProduction = async (req, res) => {
 
         // Convert product quantity from kg to liters based on density
         // Density is in g/ml, so we convert to kg/L (1 g/ml = 1 kg/L)
-        const volumeInLiters = quantity / product.density;
+        const volumeInLiters = productionQuantity / (product.density || 1);
         
         console.log('Stir Sequences:', stirSequences);
         console.log('Total Production Capacity:', totalProductionCapacity);
@@ -175,7 +197,7 @@ exports.scheduleProduction = async (req, res) => {
         // For the specific case where a single tank is selected
         if (selectedTanks.length === 1) {
             const tank = tanks[0];
-            const stirCount = parseInt(stirSequences[0]) || 1;
+            const stirCount = parseInt(stirSeq[0]) || 1;
             const tankCapacity = tank.volume * stirCount;
             
             // If a single tank is selected, it must have at least 90% of the required volume
@@ -299,24 +321,35 @@ exports.scheduleProduction = async (req, res) => {
             await transaction.rollback();
         }
         
-        // Fetch the production request again since we're in a new context
-        const productionRequest = await ProductionRequest.findByPk(req.params.id, {
-            include: [{
-                model: ProductionRequestRawMaterial,
-                include: [RawMaterial]
-            }]
-        });
-        
-        res.status(400).render('production/schedule', {
-            error: 'Error scheduling production: ' + error.message,
-            productionRequest,
-            rawMaterials: await RawMaterial.findAll(),
-            tanks: await Tank.findAll(),
-            userRole: req.user.role,
-            deadlineDate: productionRequest.Order ? productionRequest.Order.deadline : null,
-            product: await Product.findOne({ where: { name: productionRequest.product } }),
-            path: '/production/schedule'
-        });
+        // Re-render the form with the error. Guard every step: if the re-fetch or the
+        // render itself throws (e.g. the request was deleted concurrently), a bare throw
+        // here would be an unhandled rejection inside the catch and hang the request.
+        try {
+            const productionRequest = await ProductionRequest.findByPk(req.params.id, {
+                include: [
+                    { model: ProductionRequestRawMaterial, include: [RawMaterial] },
+                    { model: Order }
+                ]
+            });
+
+            if (!productionRequest) {
+                return res.status(404).send('Production request not found');
+            }
+
+            res.status(400).render('production/schedule', {
+                error: 'Error scheduling production: ' + error.message,
+                productionRequest,
+                rawMaterials: await RawMaterial.findAll(),
+                tanks: await Tank.findAll(),
+                userRole: req.user.role,
+                deadlineDate: productionRequest.Order ? productionRequest.Order.deadline : null,
+                product: await Product.findOne({ where: { name: productionRequest.product } }),
+                path: '/production/schedule'
+            });
+        } catch (renderErr) {
+            console.error('Failed to re-render schedule form after error:', renderErr);
+            res.status(500).send('Error scheduling production. Please try again.');
+        }
     }
 };
 
@@ -548,9 +581,11 @@ exports.printProduction = async (req, res) => {
             }
         }
 
-        // Generate a new file name for the updated file
+        // Friendly name shown to the user; unique on-disk name so concurrent prints of the
+        // same template don't race on one shared file before download/unlink.
         const updatedFileName = `Updated_${path.basename(filePath)}`;
-        const updatedFilePath = path.join(__dirname, '../uploads', updatedFileName);
+        const uniqueDiskName = `${Date.now()}_${Math.round(Math.random() * 1e9)}_${path.basename(filePath)}`;
+        const updatedFilePath = path.join(__dirname, '../uploads', uniqueDiskName);
 
         // Save the updated file
         await workbook.xlsx.writeFile(updatedFilePath);
@@ -576,15 +611,16 @@ exports.printProduction = async (req, res) => {
         res.download(updatedFilePath, updatedFileName, (err) => {
             if (err) {
                 console.error('Error downloading file:', err);
-                return res.status(500).send('Error downloading the file');
-            } else {
-                // Optionally delete the file after download
-                fs.unlink(updatedFilePath, (err) => {
-                    if (err) {
-                        console.error('Error deleting file:', err);
-                    }
-                });
+                // The download may have already started streaming (headers flushed); sending
+                // again would throw ERR_HTTP_HEADERS_SENT. Only respond if still safe.
+                if (!res.headersSent) {
+                    res.status(500).send('Error downloading the file');
+                }
             }
+            // Always attempt cleanup of the temp file, whether or not the download errored.
+            fs.unlink(updatedFilePath, (unlinkErr) => {
+                if (unlinkErr) console.error('Error deleting file:', unlinkErr);
+            });
         });
 
     } catch (error) {

@@ -736,6 +736,14 @@ exports.createRawMaterialRequest = async (req, res) => {
 exports.createAutoRawMaterialRequest = async (req, res) => {
     const { productId, quantity } = req.body;
 
+    // Validate quantity: without this a missing/non-numeric value makes every
+    // `needed > stock` comparison NaN>stock === false, so the handler silently
+    // creates nothing and still returns 200 "created successfully".
+    const qty = parseFloat(quantity);
+    if (isNaN(qty) || qty <= 0) {
+        return res.status(400).json({ success: false, message: 'A valid quantity is required.' });
+    }
+
     try {
         const product = await Product.findByPk(productId);
         if (!product) {
@@ -750,8 +758,10 @@ exports.createAutoRawMaterialRequest = async (req, res) => {
         const rawMaterialsToRequest = [];
 
         for (const formula of productFormulas) {
-            const rawMaterial = await RawMaterial.findByPk(formula.rawMaterialId);
-            const rawMaterialQuantityNeeded = (formula.percentage / 100) * quantity;
+            // Use the eager-loaded association; skip rows whose raw material was deleted.
+            const rawMaterial = formula.RawMaterial;
+            if (!rawMaterial) continue;
+            const rawMaterialQuantityNeeded = (formula.percentage / 100) * qty;
 
             // Only request if we need more than what's in stock
             if (rawMaterialQuantityNeeded > rawMaterial.stock) {
@@ -780,16 +790,24 @@ exports.createAutoRawMaterialRequest = async (req, res) => {
             }
         }
 
-        // Only create requests for materials that need more than current stock
-        for (const material of rawMaterialsToRequest) {
-            await RawMaterialRequest.create({
-                rawMaterialId: material.rawMaterialId,
-                materialName: material.materialName,
-                quantity: material.quantity,
-            });
+        // Create all requests in one transaction so a mid-loop failure can't leave
+        // a partial set of raw-material requests committed.
+        const transaction = await sequelize.transaction();
+        try {
+            for (const material of rawMaterialsToRequest) {
+                await RawMaterialRequest.create({
+                    rawMaterialId: material.rawMaterialId,
+                    materialName: material.materialName,
+                    quantity: material.quantity,
+                }, { transaction });
+            }
+            await transaction.commit();
+        } catch (err) {
+            await transaction.rollback();
+            throw err;
         }
 
-        res.status(200).json({ 
+        res.status(200).json({
             message: 'Raw Material Request created successfully',
             materials: rawMaterialsToRequest
         });

@@ -354,6 +354,8 @@
             </h1>
         </div>
 
+        <script id="productsToProduceData" type="application/json"><%- JSON.stringify(productsToProduce).replace(/</g, '\\u003c') %></script>
+
         <% productsToProduce.forEach(product => { %>
         <form class="productionRequestForm" action="/production/request" method="POST" enctype="multipart/form-data" class="fade-in">
             <input type="hidden" name="orderId" value="<%= order.id %>">
@@ -586,7 +588,7 @@
             form.addEventListener('submit', async function(event) {
             // Get the current product ID being submitted
             const currentProductId = form.querySelector('input[name="productId"]').value;
-            const products = JSON.parse('<%- JSON.stringify(productsToProduce) %>');
+            const products = JSON.parse(document.getElementById('productsToProduceData').textContent);
             let hasError = false;
             let errorMessage = '';
             const tolerance = 0.01;

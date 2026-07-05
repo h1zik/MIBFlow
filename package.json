@@ -4,7 +4,12 @@
   "main": "app.js",
   "scripts": {
     "start": "node app.js",
-    "dev": "nodemon app.js"
+    "dev": "nodemon app.js",
+    "db:migrate": "sequelize-cli db:migrate",
+    "db:migrate:undo": "sequelize-cli db:migrate:undo",
+    "test:ppic": "node tests/ppic.smoke.js",
+    "test:notifications": "node tests/notifications.test.js",
+    "test:chat": "node tests/chat.test.js"
   },
   "keywords": [],
   "author": "",
@@ -43,6 +48,7 @@
     "yub": "^0.11.1"
   },
   "devDependencies": {
-    "nodemon": "^3.1.14"
+    "nodemon": "^3.1.14",
+    "sequelize-cli": "^6.6.5"
   }
 }

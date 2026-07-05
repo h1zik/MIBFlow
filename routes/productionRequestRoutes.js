@@ -3,7 +3,6 @@ const { requestProductionForm, requestProduction, getProductionRequests, approve
 const { authenticate, authorize } = require('../middleware/authMiddleware');
 const upload = require('../middleware/fileUpload');
 const { getScheduleProductionForm, scheduleProduction, produceBatch, printProduction, quarantineProduction, setBGReceived, getBlendingGuide} = require('../controllers/productionController');
-const { retainSample} = require('../controllers/qcController');
 const { createAutoRawMaterialRequest} = require('../controllers/rawMaterialRequestController');
 const { deleteKanbanCard } = require('../controllers/ppicKanbanController');
 const router = express.Router();
@@ -24,11 +23,10 @@ router.post('/decline/:id', authenticate, authorize(['Production']), declineProd
 router.post('/sendToQC/:id', authenticate, authorize(['Production']), sendToQC);
 router.post('/updateStock/:id', authenticate, authorize(['Production']), updateStock);
 
-router.get('/schedule/:id', authenticate, getScheduleProductionForm);
-router.post('/schedule/:id', authenticate, scheduleProduction);
+router.get('/schedule/:id', authenticate, authorize(['PPIC', 'Production']), getScheduleProductionForm);
+router.post('/schedule/:id', authenticate, authorize(['PPIC', 'Production']), scheduleProduction);
 
 router.post('/produceBatch/:id', authenticate, authorize(['Production']), produceBatch);
-router.post('/qc/retainSample/:id', retainSample);
 
 router.get('/request/:orderId', authenticate, authorize(['PPIC']), renderRequestProductionPage);
 router.post('/request', authenticate, authorize(['PPIC']), upload.any(), createProductionRequest);
