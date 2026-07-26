@@ -13,7 +13,11 @@ const Production = sequelize.define('Production', {
     },
     batchNumber: {
         type: DataTypes.STRING,
-        allowNull: true
+        allowNull: true,
+        // The batch number is the traceability key used by QC labels, retained samples and
+        // the Inbound/Outbound ledger. Two batches must never share one. (NULL is still
+        // allowed and repeatable — a batch has no number until produceBatch runs.)
+        unique: true
     },
     startDate: {
         type: DataTypes.DATE,

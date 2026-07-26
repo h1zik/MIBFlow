@@ -16,6 +16,7 @@ const { Op } = require('sequelize');
 const Balance = require('../models/balance');
 const Forklift = require('../models/forklift');
 const { adjustStock } = require('../utils/stock');
+const { PRODUCTION_STATUS } = require('../utils/statuses');
 
 
 exports.getScheduleProductionForm = async (req, res) => {
@@ -456,21 +457,58 @@ exports.produceBatch = async (req, res) => {
             return res.status(400).send('No tank assigned to this production.');
         }
 
-        // Generate the batch number
+        // Generate the batch number: DD.MM.YY.<tank>-<seq>
+        //
+        // `stirSequence` restarts at 1 for every production request, so two batches from
+        // different requests scheduled into the same tank on the same day used to receive
+        // an identical batch number. That string is the traceability key for QC labels,
+        // retained samples and the Inbound/Outbound ledger, so collisions made a recall
+        // ambiguous. The sequence is now allocated per (day, tank) across all requests, and
+        // the write is retried if a concurrent batch takes the number first.
         const currentDate = new Date();
         const day = String(currentDate.getDate()).padStart(2, '0');
         const month = String(currentDate.getMonth() + 1).padStart(2, '0'); // Months are 0-based in JS
         const year = String(currentDate.getFullYear()).slice(-2);
-        const tankName = production.Tanks[0].name; // Assuming only one tank is used per production split
-        const stirSequence = String(production.stirSequence).padStart(2, '0');
+        const tankName = production.Tanks[0].name; // one tank per production split
+        const prefix = `${day}.${month}.${year}.${tankName}-`;
 
-        const batchNumber = `${day}.${month}.${year}.${tankName}-${stirSequence}`;
+        let saved = false;
+        let lastError = null;
+        for (let attempt = 0; attempt < 10 && !saved; attempt++) {
+            // Highest sequence already used for this day + tank.
+            const taken = await Production.findAll({
+                where: { batchNumber: { [Op.like]: `${prefix}%` } },
+                attributes: ['batchNumber'],
+            });
+            let maxSeq = 0;
+            for (const row of taken) {
+                const suffix = String(row.batchNumber).slice(prefix.length);
+                const n = parseInt(suffix, 10);
+                if (Number.isFinite(n)) maxSeq = Math.max(maxSeq, n);
+            }
+            const candidate = `${prefix}${String(maxSeq + 1).padStart(2, '0')}`;
 
-        // Update the production with the generated batch number
-        production.batchNumber = batchNumber;
-        await production.save();
+            try {
+                production.batchNumber = candidate;
+                await production.save();
+                saved = true;
+            } catch (err) {
+                // Unique index on batchNumber rejected a concurrent duplicate — recompute.
+                if (err.name === 'SequelizeUniqueConstraintError') {
+                    lastError = err;
+                    continue;
+                }
+                throw err;
+            }
+        }
 
-        if (wantsJson) return res.json({ success: true });
+        if (!saved) {
+            console.error('Could not allocate a unique batch number:', lastError);
+            if (wantsJson) return res.status(409).json({ success: false, message: 'Could not allocate a unique batch number. Please try again.' });
+            return res.status(409).send('Could not allocate a unique batch number. Please try again.');
+        }
+
+        if (wantsJson) return res.json({ success: true, batchNumber: production.batchNumber });
         res.redirect('/production/production');
     } catch (error) {
         console.error('Error producing batch:', error);
@@ -516,7 +554,7 @@ exports.getStockUpdatedProductions = async (req, res) => {
         });
     } catch (error) {
         console.error('Error fetching stock-updated productions:', error);
-        res.status(400).send(error);
+        res.status(400).send('Something went wrong. Please try again.');
     }
 };
 

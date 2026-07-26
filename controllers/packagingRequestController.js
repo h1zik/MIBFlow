@@ -96,7 +96,7 @@ exports.getPackagingRequests = async (req, res) => {
         });
     } catch (error) {
         console.error('Error fetching packaging requests:', error);
-        res.status(400).send(error);
+        res.status(400).send('Something went wrong. Please try again.');
     }
 };
 
@@ -111,7 +111,7 @@ exports.requestPackagingForm = async (req, res) => {
         });
     } catch (error) {
         console.error('Error fetching packagings:', error);
-        res.status(400).send(error);
+        res.status(400).send('Something went wrong. Please try again.');
     }
 };
 
@@ -169,7 +169,7 @@ exports.getPackagingRequestsForPpic = async (req, res) => {
         });
     } catch (error) {
         console.error('Error fetching packaging requests:', error);
-        res.status(400).send(error);
+        res.status(400).send('Something went wrong. Please try again.');
     }
 };
 
@@ -239,23 +239,65 @@ exports.submitSplitQuantities = async (req, res) => {
         const { vendorIds, splitQuantities, taxes, paymentTypes } = req.body;
         const requestId = req.params.id;
 
-        // Validate that the total split quantities equal the real quantity
+        const fail = async (status, message) => {
+            await transaction.rollback();
+            if (wantsJson) return res.status(status).json({ success: false, message });
+            return res.status(status).send(message);
+        };
+
+        const vendorIdList = Array.isArray(vendorIds) ? vendorIds : (vendorIds != null ? [vendorIds] : []);
+        const quantityList = Array.isArray(splitQuantities) ? splitQuantities : (splitQuantities != null ? [splitQuantities] : []);
+        const taxList = Array.isArray(taxes) ? taxes : (taxes != null ? [taxes] : []);
+        const paymentList = Array.isArray(paymentTypes) ? paymentTypes : (paymentTypes != null ? [paymentTypes] : []);
+
+        if (vendorIdList.length === 0) {
+            return fail(400, 'Select at least one vendor before submitting the split.');
+        }
+        if (quantityList.length !== vendorIdList.length) {
+            return fail(400, 'Every selected vendor needs a quantity.');
+        }
+
         const request = await PackagingRequest.findOne({
             where: { id: requestId },
-            include: [{ model: Packaging }],
+            include: [{ model: Packaging }, { model: PackagingRequestVendor }],
             transaction
         });
+        if (!request) {
+            return fail(404, 'Packaging request not found.');
+        }
 
-        const totalSplitQuantity = splitQuantities.reduce((acc, qty) => acc + parseInt(qty, 10), 0);
-        if (totalSplitQuantity !== request.realQuantity) {
-            await transaction.rollback();
-            if (wantsJson) {
-                return res.status(400).json({
-                    success: false,
-                    message: 'Total split quantities must equal the real quantity.'
-                });
+        // Don't wipe a split Finance has already acted on: this handler destroys the vendor
+        // rows and recreates them, so re-submitting silently deleted rows that were already
+        // Approved / Paid, taking the payment record with them.
+        const committed = (request.PackagingRequestVendors || []).filter(
+            v => v.status !== REQUEST_STATUS.PENDING
+        );
+        if (committed.length > 0) {
+            return fail(409,
+                `This request already has ${committed.length} vendor PO(s) that Finance has acted on ` +
+                `(${committed.map(v => `${v.ponumber || '#' + v.id}: ${v.status}`).join(', ')}). ` +
+                `Decline those POs first if the split really needs to change.`);
+        }
+
+        if (request.realQuantity == null) {
+            return fail(400,
+                'Set the Real Quantity for this request first — the vendor split is checked against it.');
+        }
+
+        // Packaging is counted in whole units, so integer arithmetic is correct here
+        // (unlike raw materials, which are fractional kg).
+        let totalSplitQuantity = 0;
+        for (const qty of quantityList) {
+            const parsed = parseInt(qty, 10);
+            if (!Number.isInteger(parsed) || parsed <= 0) {
+                return fail(400, 'Every split quantity must be a whole number greater than zero.');
             }
-            return res.status(400).send('Total split quantities must equal the real quantity.');
+            totalSplitQuantity += parsed;
+        }
+        if (totalSplitQuantity !== request.realQuantity) {
+            return fail(400,
+                `The split adds up to ${totalSplitQuantity} but the Real Quantity is ${request.realQuantity}. ` +
+                `Adjust the quantities so they match.`);
         }
 
         // Generate PO number for the main request (serial, locked)
@@ -265,37 +307,40 @@ exports.submitSplitQuantities = async (req, res) => {
             { where: { id: requestId }, transaction }
         );
 
-        // Clear existing splits
+        // Clear existing splits (all still Pending — guarded above)
         await PackagingRequestVendor.destroy({ where: { packagingRequestId: requestId }, transaction });
 
         // Hitung nomor vendor sekali (locked) lalu increment lokal supaya unik per submit.
         let vendorPoSeq = await getNextPoNumber(PackagingRequestVendor, transaction);
 
         // Create PackagingRequestVendor records for each split
-        for (let i = 0; i < vendorIds.length; i++) {
+        for (let i = 0; i < vendorIdList.length; i++) {
+            const paymentType = paymentList[i] || '';
             let paymentDueDate = null;
-            if (paymentTypes[i].startsWith('TOP')) {
-                const days = parseInt(paymentTypes[i].replace('TOP', ''));
-                paymentDueDate = new Date();
-                paymentDueDate.setDate(paymentDueDate.getDate() + days);
+            if (paymentType.startsWith('TOP')) {
+                const days = parseInt(paymentType.replace('TOP', ''), 10);
+                if (Number.isFinite(days)) {
+                    paymentDueDate = new Date();
+                    paymentDueDate.setDate(paymentDueDate.getDate() + days);
+                }
             }
 
             const vendorPoNumber = formatPoNumber(vendorPoSeq++, 'PO');
             await PackagingRequestVendor.create({
                 packagingRequestId: requestId,
-                vendorId: vendorIds[i],
-                splitQuantity: splitQuantities[i],
-                tax: taxes[i],
-                paymentType: paymentTypes[i],
+                vendorId: vendorIdList[i],
+                splitQuantity: parseInt(quantityList[i], 10),
+                tax: taxList[i],
+                paymentType,
                 paymentDueDate,
                 ponumber: vendorPoNumber,
-                status: 'Pending'
+                status: REQUEST_STATUS.PENDING
             }, { transaction });
         }
 
         // Update original request status
         await PackagingRequest.update(
-            { status: 'Vendor Assigned' },
+            { status: REQUEST_STATUS.VENDOR_ASSIGNED },
             { where: { id: requestId }, transaction }
         );
 
@@ -547,74 +592,13 @@ exports.setRealQuantity = async (req, res) => {
     }
 };
 
-    exports.forwardToFinance = async (req, res) => {
-        const { id } = req.params;
-
-        try {
-            // Find the PackagingRequestVendor and its associated PackagingRequest
-            const requestVendor = await PackagingRequestVendor.findByPk(id);
-            if (!requestVendor) {
-                if (req.xhr || req.headers.accept.indexOf('json') > -1) {
-                    return res.status(404).json({
-                        success: false,
-                        message: 'Request vendor not found'
-                    });
-                }
-                return res.status(404).send('Request vendor not found');
-            }
-
-            // Find the parent PackagingRequest
-            const packagingRequest = await PackagingRequest.findByPk(requestVendor.packagingRequestId);
-            if (!packagingRequest) {
-                if (req.xhr || req.headers.accept.indexOf('json') > -1) {
-                    return res.status(404).json({
-                        success: false,
-                        message: 'Parent request not found'
-                    });
-                }
-                return res.status(404).send('Parent request not found');
-            }
-
-            // Start a transaction
-            const transaction = await sequelize.transaction();
-
-            try {
-                // Update both the vendor request and parent request status
-                await Promise.all([
-                    requestVendor.update(
-                        { status: 'Pending' },
-                        { transaction }
-                    ),
-                    packagingRequest.update(
-                        { status: 'Forwarded to Finance' },
-                        { transaction }
-                    )
-                ]);
-
-                await transaction.commit();
-
-                if (req.xhr || req.headers.accept.indexOf('json') > -1) {
-                    return res.json({
-                        success: true,
-                        message: 'Successfully forwarded to finance'
-                    });
-                }
-                return res.redirect('/dashboard/purchase');
-            } catch (error) {
-                await transaction.rollback();
-                throw error;
-            }
-        } catch (error) {
-            console.error('Error forwarding to finance:', error);
-            if (req.xhr || req.headers.accept.indexOf('json') > -1) {
-                return res.status(500).json({
-                    success: false,
-                    message: 'Error forwarding to finance'
-                });
-            }
-            res.status(500).send('Internal Server Error');
-        }
-    };
+// REMOVED: forwardToFinance.
+//
+// It set the vendor row to 'Pending' and the parent request to 'Forwarded to Finance'. But
+// Finance lists vendor rows with status in [Approved, Pending, Paid], and submitSplitQuantities
+// already creates them as 'Pending' — so Finance saw the PO before this button was ever
+// pressed. The step gave the illusion of a gate that did not exist, and it was not referenced
+// by any view. Its route mount is gone too (see routes/packagingRequestRoutes.js).
 
 exports.returnPackagingVendor = async (req, res) => {
     const { id } = req.params;

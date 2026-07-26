@@ -16,7 +16,7 @@ exports.addVendor = async (req, res) => {
         res.redirect('/dashboard/purchase');
     } catch (error) {
         console.error('Error adding vendor:', error);
-        res.status(400).send(error);
+        res.status(400).send('Something went wrong. Please try again.');
     }
 };
 

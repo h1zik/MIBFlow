@@ -3,7 +3,7 @@ const { authenticate, authorize } = require('../middleware/authMiddleware');
 const { getOrders, getMarketingOrders, getRAndDOrders, getPpicDashboardData, getApprovedOrders } = require('../controllers/orderController');
 const { getProductionRequests } = require('../controllers/productionRequestController');
 const { getQCProductionList } = require('../controllers/qcController');
-const { getPaidRawMaterialRequests, assignVendor, forwardRawMaterialRequestToFinance } = require('../controllers/rawMaterialRequestController');  // Import the controller
+const { getPaidRawMaterialRequests } = require('../controllers/rawMaterialRequestController');
 const { getProductWarehouse } = require('../controllers/productWarehouseController');
 const { getPurchaseDashboard } = require('../controllers/purchaseController');
 

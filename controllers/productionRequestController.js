@@ -573,7 +573,8 @@ exports.getProductionRequests = async (req, res) => {
             path: '/dashboard/production'
         });
     } catch (error) {
-        res.status(400).send(error);
+        console.error('Request failed:', error);
+        res.status(400).send('Something went wrong. Please try again.');
     }
 };
 
@@ -590,7 +591,8 @@ exports.approveProductionRequest = async (req, res) => {
         await request.save();
         res.redirect('/dashboard/production');
     } catch (error) {
-        res.status(400).send(error);
+        console.error('Request failed:', error);
+        res.status(400).send('Something went wrong. Please try again.');
     }
 };
 
@@ -700,7 +702,7 @@ exports.declineProductionRequest = async (req, res) => {
         // Rollback in case of error
         await transaction.rollback();
         console.error('Error declining production request:', error);
-        res.status(400).send(error);
+        res.status(400).send('Something went wrong. Please try again.');
     }
 };
 
@@ -746,7 +748,8 @@ exports.sendToQC = async (req, res) => {
         res.redirect('/dashboard/production');
     } catch (error) {
         if (wantsJson) return res.status(400).json({ success: false, message: 'Error sending to QC' });
-        res.status(400).send(error);
+        console.error('Request failed:', error);
+        res.status(400).send('Something went wrong. Please try again.');
     }
 };
 
@@ -1093,7 +1096,14 @@ exports.renderRequestProductionPage = async (req, res) => {
 
 exports.createProductionRequest = async (req, res) => {
     const { orderId, productId, productName, quantity, prodreqnumber } = req.body;
-    const wantsJson = req.xhr || (req.headers.accept && req.headers.accept.indexOf('json') > -1);
+
+    // This endpoint is submitted by a normal HTML form, so answer with a redirect + flash
+    // unless the caller genuinely cannot render HTML. A plain `accept.includes('json')`
+    // check is not enough: browsers and HTTP clients alike send
+    // `Accept: application/json, text/plain, */*` or `text/html,...`, so that test sent the
+    // form-posting user a JSON blob instead of the page.
+    const accept = req.headers.accept || '';
+    const wantsJson = req.xhr || (accept.includes('json') && !accept.includes('text/html'));
 
     // Every failure below used to answer with a bare `res.status(400).send(text)`, which
     // threw away the whole filled-in form and left PPIC on a blank page with no way

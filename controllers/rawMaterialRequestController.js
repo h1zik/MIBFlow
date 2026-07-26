@@ -28,7 +28,8 @@ exports.getRawMaterialRequests = async (req, res) => {
             path: '/dashboard/raw-material-warehouse'
         });
     } catch (error) {
-        res.status(400).send(error);
+        console.error('Request failed:', error);
+        res.status(400).send('Something went wrong. Please try again.');
     }
 };
 
@@ -43,7 +44,7 @@ exports.requestRawMaterialForm = async (req, res) => {
         });
     } catch (error) {
         console.error('Error fetching raw material:', error);
-        res.status(400).send(error);
+        res.status(400).send('Something went wrong. Please try again.');
     }
 };
 
@@ -137,53 +138,22 @@ exports.getRawMaterialRequestsForPpic = async (req, res) => {
         });
     } catch (error) {
         console.error('Error fetching raw material requests:', error);
-        res.status(400).send(error);
+        res.status(400).send('Something went wrong. Please try again.');
     }
 };
 
-exports.assignVendor = async (req, res) => {
-    const { id } = req.params;
-    const { vendorId } = req.body;
-    console.log('assignVendor called', id, vendorId);
-
-    try {
-        const request = await RawMaterialRequest.findByPk(id);
-        if (!request) {
-            console.log('Request not found');
-            return res.status(404).send({ error: 'Request not found' });
-        }
-
-        request.vendorId = vendorId;
-        request.status = 'Vendor Assigned';
-        await request.save();
-        console.log('Vendor assigned');
-        res.redirect('/dashboard/purchase');
-    } catch (error) {
-        console.error('Error assigning vendor:', error);
-        res.status(400).send(error);
-    }
-};
-
-exports.forwardRawMaterialRequestToFinance = async (req, res) => {
-    const { id } = req.params;
-    console.log('forwardRawMaterialRequestToFinance called', id);
-
-    try {
-        const request = await RawMaterialRequest.findByPk(id);
-        if (!request) {
-            console.log('Request not found');
-            return res.status(404).json({ error: 'Request not found' });
-        }
-
-        request.status = 'Forwarded to Finance';
-        await request.save();
-        console.log('Request forwarded to finance');
-        res.status(200).json({ success: true, message: 'Successfully forwarded to finance' });
-    } catch (error) {
-        console.error('Error forwarding request to finance:', error);
-        res.status(400).json({ error: error.message });
-    }
-};
+// REMOVED: assignVendor / forwardRawMaterialRequestToFinance.
+//
+// `assignVendor` wrote RawMaterialRequest.vendorId and status 'Vendor Assigned' without
+// creating any RawMaterialRequestVendor rows. Finance lists that vendor table, so a request
+// sourced this way could never be approved or paid — a dead end with no way back.
+// `forwardRawMaterialRequestToFinance` only relabelled the parent request; the vendor rows
+// Finance reads are created as 'Pending' by submitSplitQuantities, a status Finance already
+// displays, so "Forward to Finance" changed nothing that mattered.
+//
+// Neither was referenced by any view. Vendor sourcing now has exactly one path:
+// POST /rawMaterial/splitQuantity/:id (submitSplitQuantities), which creates the vendor rows
+// and their PO numbers together.
 
 exports.getPaidRawMaterialRequests = async (req, res) => {
     try {
@@ -450,7 +420,7 @@ exports.getPaidRawMaterialRequests = async (req, res) => {
         });
     } catch (error) {
         console.error('Error fetching raw material requests:', error);
-        res.status(400).send(error);
+        res.status(400).send('Something went wrong. Please try again.');
     }
 };
 
@@ -701,7 +671,8 @@ exports.getCompletedRawMaterialRequests = async (req, res) => {
             path: '/rawMaterial/completed'
         });
     } catch (error) {
-        res.status(400).send(error);
+        console.error('Request failed:', error);
+        res.status(400).send('Something went wrong. Please try again.');
     }
 };
 
@@ -866,20 +837,31 @@ exports.markRequestAsCompleted = async (req, res) => {
             return res.status(404).send({ error: 'Raw material request not found' });
         }
 
+        const vendors = request.RawMaterialRequestVendors || [];
+
+        // A request with NO vendors must not close. `[].every()` is true, so a request that
+        // was never sourced, paid or received used to be marked Completed and then vanished
+        // from every dashboard.
+        if (vendors.length === 0) {
+            const message = 'Cannot mark as completed: no vendor has been assigned to this request yet.';
+            if (wantsJson) return res.status(400).json({ success: false, error: message });
+            return res.status(400).send({ error: message });
+        }
+
         // Check if all vendors are either Completed or Quarantined
-        const allVendorsCompleted = request.RawMaterialRequestVendors.every(vendor =>
-            vendor.status === 'Completed' || vendor.status === 'Quarantined'
+        const outstanding = vendors.filter(vendor =>
+            vendor.status !== REQUEST_STATUS.COMPLETED && vendor.status !== REQUEST_STATUS.QUARANTINED
         );
 
-        if (!allVendorsCompleted) {
-            if (wantsJson) return res.status(400).json({ success: false, error: 'Cannot mark as completed. Some vendors are still pending.' });
-            return res.status(400).send({
-                error: 'Cannot mark as completed. Some vendors are still pending.'
-            });
+        if (outstanding.length > 0) {
+            const message = `Cannot mark as completed: ${outstanding.length} of ${vendors.length} vendor deliveries are still open ` +
+                `(${outstanding.map(v => v.status).join(', ')}).`;
+            if (wantsJson) return res.status(400).json({ success: false, error: message });
+            return res.status(400).send({ error: message });
         }
 
         // Update the request status to Completed
-        request.status = 'Completed';
+        request.status = REQUEST_STATUS.COMPLETED;
         await request.save();
 
         if (wantsJson) { return res.json({ success: true }); }
@@ -973,23 +955,67 @@ exports.submitSplitQuantities = async (req, res) => {
         const { vendorIds, splitQuantities, taxes, paymentTypes } = req.body;
         const requestId = req.params.id;
 
-        // Validate that the total split quantities equal the real quantity
-        const realQuantity = await RawMaterialRequest.findOne({
-            where: { id: requestId },
-            attributes: ['realQuantity'],
+        const fail = async (status, message) => {
+            await transaction.rollback();
+            if (wantsJson) return res.status(status).json({ success: false, message });
+            return res.status(status).send(message);
+        };
+
+        const vendorIdList = Array.isArray(vendorIds) ? vendorIds : (vendorIds != null ? [vendorIds] : []);
+        const quantityList = Array.isArray(splitQuantities) ? splitQuantities : (splitQuantities != null ? [splitQuantities] : []);
+        const taxList = Array.isArray(taxes) ? taxes : (taxes != null ? [taxes] : []);
+        const paymentList = Array.isArray(paymentTypes) ? paymentTypes : (paymentTypes != null ? [paymentTypes] : []);
+
+        if (vendorIdList.length === 0) {
+            return fail(400, 'Select at least one vendor before submitting the split.');
+        }
+        if (quantityList.length !== vendorIdList.length) {
+            return fail(400, 'Every selected vendor needs a quantity.');
+        }
+
+        const request = await RawMaterialRequest.findByPk(requestId, {
+            include: [RawMaterialRequestVendor],
             transaction
         });
+        if (!request) {
+            return fail(404, 'Raw material request not found.');
+        }
 
-        const totalSplitQuantity = splitQuantities.reduce((acc, qty) => acc + parseInt(qty, 10), 0);
-        if (totalSplitQuantity !== realQuantity.realQuantity) {
-            await transaction.rollback();
-            if (wantsJson) {
-                return res.status(400).json({
-                    success: false,
-                    message: 'Total split quantities must equal the real quantity.'
-                });
+        // Don't wipe a split that Finance has already acted on. This handler clears the
+        // existing vendor rows and recreates them, so re-submitting used to silently delete
+        // rows that were already Approved / Paid — the payment record vanished with them.
+        const committed = (request.RawMaterialRequestVendors || []).filter(
+            v => v.status !== REQUEST_STATUS.PENDING
+        );
+        if (committed.length > 0) {
+            return fail(409,
+                `This request already has ${committed.length} vendor PO(s) that Finance has acted on ` +
+                `(${committed.map(v => `${v.ponumber || '#' + v.id}: ${v.status}`).join(', ')}). ` +
+                `Decline those POs first if the split really needs to change.`);
+        }
+
+        // The split has to add up to the quantity Purchase confirmed with the vendors.
+        if (request.realQuantity == null) {
+            return fail(400,
+                'Set the Real Quantity for this request first — the vendor split is checked against it.');
+        }
+
+        // Raw-material quantities are FLOAT (kg can be fractional), so sum with parseFloat.
+        // parseInt used to truncate every decimal, which made a split like 250.5 + 249.5 add
+        // up to 499 and be rejected even though it was exactly right.
+        let totalSplitQuantity = 0;
+        for (const qty of quantityList) {
+            const parsed = parseFloat(qty);
+            if (!Number.isFinite(parsed) || parsed <= 0) {
+                return fail(400, 'Every split quantity must be a positive number.');
             }
-            return res.status(400).send('Total split quantities must equal the real quantity.');
+            totalSplitQuantity += parsed;
+        }
+        // Compare with a tolerance so floating-point addition can't reject an exact split.
+        if (Math.abs(roundQty(totalSplitQuantity) - roundQty(request.realQuantity)) > 0.01) {
+            return fail(400,
+                `The split adds up to ${roundQty(totalSplitQuantity)} but the Real Quantity is ` +
+                `${roundQty(request.realQuantity)}. Adjust the quantities so they match.`);
         }
 
         // Generate PO number for the main request (serial, locked)
@@ -999,27 +1025,30 @@ exports.submitSplitQuantities = async (req, res) => {
             { where: { id: requestId }, transaction }
         );
 
-        // Clear existing splits
+        // Clear existing splits (all still Pending — guarded above)
         await RawMaterialRequestVendor.destroy({ where: { rawMaterialRequestId: requestId }, transaction });
 
         // Hitung nomor vendor sekali (locked) lalu increment lokal supaya unik per submit.
         let vendorPoSeq = await getNextPoNumber(RawMaterialRequestVendor, transaction);
 
         // Create new splits with individual PO numbers
-        for (let i = 0; i < vendorIds.length; i++) {
+        for (let i = 0; i < vendorIdList.length; i++) {
             const vendorPoNumber = formatPoNumber(vendorPoSeq++);
             await RawMaterialRequestVendor.create({
                 rawMaterialRequestId: requestId,
-                vendorId: vendorIds[i],
-                splitQuantity: splitQuantities[i],
-                tax: taxes[i],
-                paymentType: paymentTypes[i],
+                vendorId: vendorIdList[i],
+                splitQuantity: roundQty(parseFloat(quantityList[i])),
+                tax: taxList[i],
+                paymentType: paymentList[i],
                 ponumber: vendorPoNumber
             }, { transaction });
         }
 
         // Update the status to "Vendor Assigned"
-        await RawMaterialRequest.update({ status: 'Vendor Assigned' }, { where: { id: requestId }, transaction });
+        await RawMaterialRequest.update(
+            { status: REQUEST_STATUS.VENDOR_ASSIGNED },
+            { where: { id: requestId }, transaction }
+        );
 
         await transaction.commit();
 

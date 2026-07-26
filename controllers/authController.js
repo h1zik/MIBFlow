@@ -34,13 +34,27 @@ exports.signup = async (req, res) => {
     }
 
     try {
+        // Check before inserting so the user gets a specific message rather than relying on
+        // the unique index to fail. (The index is still the real guard against a race.)
+        const existing = await User.findOne({ where: { username } });
+        if (existing) {
+            return res.status(409).render('auth/signup', {
+                error: `The username "${username}" is already taken. Pick another one.`,
+                userRole: null,
+                path: '/auth/signup'
+            });
+        }
+
         const hashedPassword = await bcrypt.hash(password, 10);
         await User.create({ username, role, password: hashedPassword });
         res.redirect('/auth/login?error=Account created. Please sign in.');
     } catch (error) {
         console.error('Signup error:', error);
-        res.status(400).render('auth/signup', {
-            error: 'Could not create account. Username may already exist.',
+        const taken = error.name === 'SequelizeUniqueConstraintError';
+        res.status(taken ? 409 : 400).render('auth/signup', {
+            error: taken
+                ? `The username "${username}" is already taken. Pick another one.`
+                : 'Could not create account. Please try again.',
             userRole: null,
             path: '/auth/signup'
         });

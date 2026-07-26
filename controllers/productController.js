@@ -182,7 +182,7 @@ exports.listStock = async (req, res) => {
         });
     } catch (error) {
         console.error('Error listing products:', error);
-        res.status(400).send(error);
+        res.status(400).send('Something went wrong. Please try again.');
     }
 };
 

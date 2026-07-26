@@ -44,41 +44,53 @@ const getFinanceData = async () => {
             raw: true
         });
 
-        // Get spending from raw materials
+        // Get spending from raw materials.
+        //
+        // The date column MUST be qualified. A bare col('createdAt') is ambiguous once the
+        // RawMaterialRequest join is added (both tables have one), so MySQL rejected the whole
+        // query with "Column 'createdAt' in field list is ambiguous" on every Finance page
+        // load. getFinanceData swallows its own errors and returns empty arrays, so this was
+        // invisible — the dashboard's charts are currently built client-side from the
+        // all* arrays, which is why nobody noticed the aggregate never worked.
+        const rmDate = sequelize.fn('DATE', sequelize.col('RawMaterialRequestVendor.createdAt'));
         const rawMaterialSpending = await RawMaterialRequestVendor.findAll({
             where: {
                 status: 'Paid'
             },
             include: [{
                 model: RawMaterialRequest,
-                include: [RawMaterial],
-                attributes: []
+                // `attributes: []` on BOTH levels: the join is still needed for the price, but
+                // any selected column would land in the SELECT list without being in GROUP BY,
+                // which MySQL's ONLY_FULL_GROUP_BY (on by default since 5.7) rejects.
+                attributes: [],
+                include: [{ model: RawMaterial, attributes: [] }]
             }],
             attributes: [
-                [sequelize.fn('DATE', sequelize.col('createdAt')), 'date'],
-                [sequelize.literal('SUM(splitQuantity * RawMaterialRequest.RawMaterial.price)'), 'total']
+                [rmDate, 'date'],
+                [sequelize.literal('SUM(`RawMaterialRequestVendor`.`splitQuantity` * `RawMaterialRequest->RawMaterial`.`price`)'), 'total']
             ],
-            group: [sequelize.fn('DATE', sequelize.col('createdAt'))],
-            order: [[sequelize.fn('DATE', sequelize.col('createdAt')), 'ASC']],
+            group: [rmDate],
+            order: [[rmDate, 'ASC']],
             raw: true
         });
 
-        // Get spending from packaging
+        // Get spending from packaging (same qualification applies)
+        const pkgDate = sequelize.fn('DATE', sequelize.col('PackagingRequestVendor.createdAt'));
         const packagingSpending = await PackagingRequestVendor.findAll({
             where: {
                 status: 'Paid'
             },
             include: [{
                 model: PackagingRequest,
-                include: [Packaging],
-                attributes: []
+                attributes: [],
+                include: [{ model: Packaging, attributes: [] }]
             }],
             attributes: [
-                [sequelize.fn('DATE', sequelize.col('createdAt')), 'date'],
-                [sequelize.literal('SUM(splitQuantity * PackagingRequest.Packaging.price)'), 'total']
+                [pkgDate, 'date'],
+                [sequelize.literal('SUM(`PackagingRequestVendor`.`splitQuantity` * `PackagingRequest->Packaging`.`price`)'), 'total']
             ],
-            group: [sequelize.fn('DATE', sequelize.col('createdAt'))],
-            order: [[sequelize.fn('DATE', sequelize.col('createdAt')), 'ASC']],
+            group: [pkgDate],
+            order: [[pkgDate, 'ASC']],
             raw: true
         });
 
@@ -105,7 +117,10 @@ const getFinanceData = async () => {
             spending
         };
     } catch (error) {
-        console.error('Error getting finance data:', error);
+        // Loud on purpose: a swallowed error here reads as "no spending" rather than
+        // "the query is broken", which is exactly how the ambiguous-column bug above
+        // survived unnoticed.
+        console.error('Finance income/spending aggregate failed (income & spending will be empty):', error);
         return { income: [], spending: [] };
     }
 };
@@ -204,7 +219,7 @@ exports.getFinanceRawMaterialRequests = async (req, res) => {
         });
     } catch (error) {
         console.error('Error fetching requests for finance:', error);
-        res.status(400).send(error);
+        res.status(400).send('Something went wrong. Please try again.');
     }
 };
 

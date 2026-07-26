@@ -1,5 +1,5 @@
 const express = require('express');
-const { createOrderForm, createOrder, checkStockForm, checkStock, getOrders, approveOrder, processOrder, declineOrder, addCustomerForm, addCustomer, checkOrderStock, requestFormula, getOrderDetails, deliverOrder, getDeliveredOrders, updateSONumber, updateDate, handlePPICRework, getProductsForCustomer } = require('../controllers/orderController');
+const { createOrderForm, createOrder, checkStockForm, checkStock, getOrders, approveOrder, declineOrder, addCustomerForm, addCustomer, checkOrderStock, requestFormula, getOrderDetails, deliverOrder, getDeliveredOrders, updateSONumber, updateDate, handlePPICRework, getProductsForCustomer } = require('../controllers/orderController');
 const { authenticate, authorize } = require('../middleware/authMiddleware');
 const fileUpload = require('../middleware/fileUpload');
 
@@ -11,7 +11,8 @@ router.get('/checkStock', authenticate, authorize(['PPIC']), checkStockForm);
 router.post('/checkStock', authenticate, authorize(['PPIC']), checkStock);
 router.get('/all', authenticate, authorize(['PPIC', 'Finance']), getOrders);
 router.post('/approve/:id', authenticate, authorize(['PPIC']), approveOrder);
-router.post('/process/:id', authenticate, authorize(['PPIC']), processOrder);
+// Removed: POST /process/:id — it parked the order in 'Processing', a status no dashboard
+// queries, and was not linked from any view. See utils/statuses.js.
 router.post('/decline/:id', authenticate, authorize(['PPIC']), declineOrder);
 router.post('/deliver/:id', authenticate, authorize(['Marketing']), deliverOrder);
 router.get('/delivered', authenticate, authorize(['Marketing','PPIC','Finance']), getDeliveredOrders);

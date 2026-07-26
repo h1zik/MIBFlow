@@ -1,8 +1,11 @@
 const { DataTypes } = require('sequelize');
 const sequelize = require('../config/database');
-const Order = require('../models/order');
-const ProductionRequestRawMaterial = require('../models/productionRequestRawMaterial');
-const { Production }= require('../models/production');
+
+// No model imports here on purpose. This file used to require ../models/production, which
+// requires this file back, so Node returned a half-initialised module and the app logged
+// "Accessing non-existent property 'Production' of module exports inside circular dependency"
+// on every boot. All three imports were unused anyway — every association between these
+// models is declared in models/associations.js, which loads after all models are defined.
 
 const ProductionRequest = sequelize.define('ProductionRequest', {
     id: {

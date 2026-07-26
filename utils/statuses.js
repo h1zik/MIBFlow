@@ -13,7 +13,10 @@
 // Status Order (penjualan)
 const ORDER_STATUS = Object.freeze({
     PENDING: 'Pending',
-    PROCESSING: 'Processing',
+    // NOTE: 'Processing' was removed. No dashboard ever queried it — the PPIC board lists
+    // [Pending, On Production, Production Completed] and the Finance table lists
+    // [Approved, Paid, Partially Delivered] — so an order set to 'Processing' vanished from
+    // every role with no way back. The only writer (POST /orders/process/:id) is gone too.
     ON_PRODUCTION: 'On Production',
     PRODUCTION_COMPLETED: 'Production Completed',
     APPROVED: 'Approved',
@@ -69,19 +72,42 @@ const QC_STATUS = Object.freeze({
     REJECT_PARTIAL: 'Reject Sebagian',
 });
 
-// Status Complain & ComplainItem
+/**
+ * Status ComplainItem — the per-product line of a complaint. This is the one that travels
+ * through the rework workflow. The column is a free-form STRING.
+ */
 const COMPLAIN_STATUS = Object.freeze({
     OPEN: 'Open',
+    PENDING: 'Pending',
     FORMULA_REQUESTED: 'Formula Requested',
     RAW_MATERIALS_ADDED: 'Raw Materials Added',
     SENT_TO_QC: 'Sent to QC',
     SENT_TO_PRODUCTION: 'Sent to Production',
     SENT_TO_PPIC: 'Sent to PPIC',
+    IN_PRODUCTION: 'In Production',
     REWORK_APPROVED: 'Rework Approved',
     SCHEDULED: 'Scheduled',
     READY_TO_DELIVER: 'Ready to Deliver',
+    DELIVERED: 'Delivered',
+    QUARANTINED: 'Quarantined',
     REJECTED: 'Rejected',
     COMPLETED: 'Completed',
+});
+
+/**
+ * Status Complain — the PARENT record.
+ *
+ * Careful: this is a different vocabulary from COMPLAIN_STATUS above. `Complains.status` is a
+ * MySQL ENUM('Open','In Progress','Scheduled','Resolved','Closed'), so writing an item status
+ * such as 'Completed' to it fails with a database error. Keeping the two sets separate makes
+ * that impossible to get wrong by accident.
+ */
+const COMPLAIN_PARENT_STATUS = Object.freeze({
+    OPEN: 'Open',
+    IN_PROGRESS: 'In Progress',
+    SCHEDULED: 'Scheduled',
+    RESOLVED: 'Resolved',
+    CLOSED: 'Closed',
 });
 
 // Order yang masih dalam pipeline produksi (dipakai dashboard PPIC, dll)
@@ -211,6 +237,7 @@ module.exports = {
     REQUEST_STATUS,
     QC_STATUS,
     COMPLAIN_STATUS,
+    COMPLAIN_PARENT_STATUS,
     ACTIVE_PRODUCTION_ORDER_STATUSES,
     TERMINAL_PRODUCTION_STATUSES,
     ORDER_TRANSITIONS,

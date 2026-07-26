@@ -11,7 +11,6 @@ const {
     createPackagingRequest,
     submitSplitQuantities,
     setRealQuantity,
-    forwardToFinance,
     returnPackagingVendor,
     noReturnPackagingVendor,
     updatePoNumber,
@@ -43,7 +42,10 @@ router.post('/complete/:id', authenticate, authorize(['PPIC']), completePackagin
 // Purchase routes
 router.post('/purchase/setRealQuantity/:id', authenticate, authorize(['Purchase']), setRealQuantity);
 router.post('/purchase/submitSplitQuantities/:id', authenticate, authorize(['Purchase']), submitSplitQuantities);
-router.post('/purchase/forwardToFinance/:id', authenticate, authorize(['Purchase']), forwardToFinance);
+// Removed: POST /purchase/forwardToFinance/:id — it set the vendor row to 'Pending', which is
+// a status Finance already lists, so Finance saw the PO before the button was ever pressed;
+// the only real effect was relabelling the parent request. Not referenced by any view.
+// See routes/vendorRoutes.js for the same removal on the raw-material side.
 router.post('/vendor/:id/return', authenticate, authorize(['Purchase']), returnPackagingVendor);
 router.post('/vendor/:id/no-return', authenticate, authorize(['Purchase']), noReturnPackagingVendor);
 router.post('/purchase/updatePoNumber/:id', authenticate, authorize(['Purchase']), updatePoNumber);

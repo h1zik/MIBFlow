@@ -18,6 +18,7 @@ const ProductionRequest = require('../models/productionRequest');
 const fs = require('fs');
 const path = require('path');
 const User = require('../models/user');
+const { QC_STATUS, REQUEST_STATUS, COMPLAIN_STATUS } = require('../utils/statuses');
 
 exports.getQCProductionList = async (req, res) => {
     try {
@@ -188,7 +189,7 @@ exports.getQCProductionList = async (req, res) => {
         });
     } catch (error) {
         console.error('Error fetching QC production list:', error);
-        res.status(400).send(error);
+        res.status(400).send('Something went wrong. Please try again.');
     }
 };
 
@@ -227,7 +228,7 @@ exports.proceedToRework = async (req, res) => {
         res.redirect('/dashboard/qc');
     } catch (error) {
         console.error('Error updating complain item status:', error);
-        res.status(400).send(error);
+        res.status(400).send('Something went wrong. Please try again.');
     }
 };
 
@@ -243,7 +244,7 @@ exports.rejectComplainItem = async (req, res) => {
         res.redirect('/dashboard/qc');
     } catch (error) {
         console.error('Error updating complain item status:', error);
-        res.status(400).send(error);
+        res.status(400).send('Something went wrong. Please try again.');
     }
 };
 
@@ -369,11 +370,23 @@ exports.updateQCStatus = async (req, res) => {
     }
 };
 
+// QC verdicts an incoming delivery may receive. Anything outside this set used to be
+// persisted verbatim, and the row then matched no dashboard query at all — the delivery
+// silently vanished from QC, the warehouse and Purchase in one go.
+const INCOMING_QC_STATUSES = [QC_STATUS.PASS, QC_STATUS.FAIL, QC_STATUS.REJECT_PARTIAL];
+
 exports.updateQCStatusPackaging = async (req, res) => {
     const { id } = req.params;
     const { qcStatus, qcComment, rejectComment } = req.body;
 
     try {
+        if (!INCOMING_QC_STATUSES.includes(qcStatus)) {
+            return res.status(400).json({
+                success: false,
+                message: `Invalid QC status. Expected one of: ${INCOMING_QC_STATUSES.join(', ')}.`
+            });
+        }
+
         const requestVendor = await PackagingRequestVendor.findByPk(id, {
             include: [{
                 model: PackagingRequest,
@@ -382,6 +395,14 @@ exports.updateQCStatusPackaging = async (req, res) => {
         });
         if (!requestVendor) {
             return res.status(404).json({ success: false, message: 'Packaging Request Vendor not found' });
+        }
+
+        // Don't rewrite the verdict after the goods have already been booked into stock.
+        if (requestVendor.status === REQUEST_STATUS.COMPLETED) {
+            return res.status(400).json({
+                success: false,
+                message: 'This delivery has already been received into stock; its QC result can no longer be changed.'
+            });
         }
 
         requestVendor.qcStatus = qcStatus;
@@ -454,16 +475,40 @@ exports.updateQCStatusRawMaterial = async (req, res) => {
     const { qcStatus, qcComment, rejectComment, batchNumber, expiredDate } = req.body;
 
     try {
+        if (!INCOMING_QC_STATUSES.includes(qcStatus)) {
+            return res.status(400).json({
+                success: false,
+                message: `Invalid QC status. Expected one of: ${INCOMING_QC_STATUSES.join(', ')}.`
+            });
+        }
+
         const requestVendor = await RawMaterialRequestVendor.findByPk(id);
         if (!requestVendor) {
             return res.status(404).json({ success: false, message: 'Raw Material Request Vendor not found' });
+        }
+
+        // Don't rewrite the verdict after the goods have already been booked into stock.
+        if (requestVendor.status === REQUEST_STATUS.COMPLETED) {
+            return res.status(400).json({
+                success: false,
+                message: 'This delivery has already been received into stock; its QC result can no longer be changed.'
+            });
+        }
+
+        // A Pass verdict is what unlocks the goods for stock-in, so the batch number and
+        // expiry date that travel with it are mandatory rather than optional.
+        if (qcStatus === QC_STATUS.PASS && (!batchNumber || !expiredDate)) {
+            return res.status(400).json({
+                success: false,
+                message: 'Batch number and expiry date are required when passing a raw-material delivery.'
+            });
         }
 
         requestVendor.qcStatus = qcStatus;
         requestVendor.qcComment = qcComment;
 
         // Only update batch number and expiry date if QC status is Pass
-        if (qcStatus === 'Pass') {
+        if (qcStatus === QC_STATUS.PASS) {
             requestVendor.batchNumber = batchNumber;
             requestVendor.expiredDate = expiredDate;
             requestVendor.rejectQuantity = requestVendor.rejectQuantity;

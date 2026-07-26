@@ -1,14 +1,35 @@
-<% if (typeof success !== 'undefined' && success) { %>
-<div class="mib-flash mib-flash-success alert-dismissible fade show" role="alert">
-    <i class="bi bi-check-circle-fill"></i>
-    <span><%= success %></span>
-    <button type="button" class="btn-close ms-auto" data-bs-dismiss="alert" aria-label="Close"></button>
-</div>
-<% } %>
-<% if (typeof error !== 'undefined' && error) { %>
+<%#
+  Flash / inline message banner.
+
+  Reads two sources so it works no matter how the message arrived:
+    1. `messages` — set by express-flash at render time from req.flash(). This is what a
+       controller produces with req.flash('error', '…') followed by a redirect.
+    2. `success` / `error` locals — passed directly by a controller that re-renders a form
+       instead of redirecting.
+
+  Multi-line messages (e.g. a stock shortfall listing several materials) are rendered in a
+  <pre> so the line breaks survive.
+%>
+<%
+    const _flash = (typeof messages !== 'undefined' && messages) ? messages : {};
+    const _successes = [].concat(_flash.success || []).concat(
+        (typeof success !== 'undefined' && success) ? [success] : []
+    ).filter(Boolean);
+    const _errors = [].concat(_flash.error || []).concat(
+        (typeof error !== 'undefined' && error) ? [error] : []
+    ).filter(Boolean);
+%>
+<% _errors.forEach(function (msg) { %>
 <div class="mib-flash mib-flash-error alert-dismissible fade show" role="alert">
     <i class="bi bi-exclamation-triangle-fill"></i>
-    <span><%= error %></span>
+    <% if (String(msg).includes('\n')) { %><pre class="mb-0" style="white-space:pre-wrap"><%= msg %></pre><% } else { %><span><%= msg %></span><% } %>
     <button type="button" class="btn-close ms-auto" data-bs-dismiss="alert" aria-label="Close"></button>
 </div>
-<% } %>
+<% }); %>
+<% _successes.forEach(function (msg) { %>
+<div class="mib-flash mib-flash-success alert-dismissible fade show" role="alert">
+    <i class="bi bi-check-circle-fill"></i>
+    <% if (String(msg).includes('\n')) { %><pre class="mb-0" style="white-space:pre-wrap"><%= msg %></pre><% } else { %><span><%= msg %></span><% } %>
+    <button type="button" class="btn-close ms-auto" data-bs-dismiss="alert" aria-label="Close"></button>
+</div>
+<% }); %>
