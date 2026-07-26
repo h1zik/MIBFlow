@@ -20,7 +20,8 @@ const ProductionRequestPackaging = require('../models/productionRequestPackaging
 const OrderConsumable = require('../models/orderConsumable');
 const User = require('../models/user'); // Add User model
 const { Op } = require('sequelize');
-const { adjustStock } = require('../utils/stock');
+const { adjustStock, roundQty } = require('../utils/stock');
+const { ORDER_STATUS, PRODUCTION_STATUS } = require('../utils/statuses');
 
 
 exports.requestProductionForm = async (req, res) => {
@@ -1092,13 +1093,26 @@ exports.renderRequestProductionPage = async (req, res) => {
 
 exports.createProductionRequest = async (req, res) => {
     const { orderId, productId, productName, quantity, prodreqnumber } = req.body;
+    const wantsJson = req.xhr || (req.headers.accept && req.headers.accept.indexOf('json') > -1);
+
+    // Every failure below used to answer with a bare `res.status(400).send(text)`, which
+    // threw away the whole filled-in form and left PPIC on a blank page with no way
+    // forward. Flash the reason and send them back to the request-production page for
+    // this order instead — that page recomputes the shortages and already carries the
+    // "Request Raw Material" / "Request Packaging" buttons they need next.
+    const respondError = (status, message) => {
+        if (wantsJson) return res.status(status).json({ success: false, message });
+        req.flash('error', message);
+        return res.redirect(orderId ? `/ppic/request/${orderId}` : '/dashboard/ppic');
+    };
+
     const transaction = await sequelize.transaction();
 
     try {
         // Validate required fields
         if (!productId || !productName || !quantity) {
             await transaction.rollback();
-            return res.status(400).send('Missing required fields');
+            return respondError(400, 'Product and quantity are required.');
         }
 
         // Formula now comes from the structured DB formula (ProductFormula); a file
@@ -1117,17 +1131,42 @@ exports.createProductionRequest = async (req, res) => {
         const productionQuantity = parseFloat(quantity);
         if (isNaN(productionQuantity) || productionQuantity <= 0) {
             await transaction.rollback();
-            return res.status(400).send('Invalid quantity: must be a positive number.');
+            return respondError(400, 'Invalid quantity: must be a positive number.');
         }
 
         // Idempotency guard: a double-click, page refresh, or re-POST resubmits the same
-        // prodreqnumber. Without this, a second submit creates a duplicate request and
-        // deducts raw-material + packaging stock a second time for one real production.
-        if (prodreqnumber) {
-            const duplicate = await ProductionRequest.findOne({ where: { prodreqnumber }, transaction });
-            if (duplicate) {
+        // request. Without this, a second submit creates a duplicate request and deducts
+        // raw-material + packaging stock a second time for one real production.
+        //
+        // prodreqnumber is the primary key for that check, so it is now required — when it
+        // was blank the whole guard was skipped and the duplicate went through.
+        if (!prodreqnumber) {
+            await transaction.rollback();
+            return respondError(400, 'Production request number is missing. Please reload the page and submit again.');
+        }
+        const duplicate = await ProductionRequest.findOne({ where: { prodreqnumber }, transaction });
+        if (duplicate) {
+            await transaction.rollback();
+            return respondError(409, 'This production request has already been submitted.');
+        }
+
+        // Second line of defence keyed on the business identity rather than the form token:
+        // one live request per (order, product). Catches a resubmit from a freshly reloaded
+        // page, which carries a brand-new prodreqnumber.
+        if (orderId) {
+            const activeForProduct = await ProductionRequest.findOne({
+                where: {
+                    orderId,
+                    product: productName,
+                    status: { [Op.notIn]: [PRODUCTION_STATUS.COMPLETED, PRODUCTION_STATUS.DECLINED] }
+                },
+                transaction
+            });
+            if (activeForProduct) {
                 await transaction.rollback();
-                return res.status(409).send('This production request has already been submitted.');
+                return respondError(409,
+                    `There is already an active production request (${activeForProduct.prodreqnumber || '#' + activeForProduct.id}) ` +
+                    `for "${productName}" on this order.`);
             }
         }
 
@@ -1145,7 +1184,7 @@ exports.createProductionRequest = async (req, res) => {
             // Formula referencing a deleted raw material would otherwise crash below.
             if (!rawMaterial) {
                 await transaction.rollback();
-                return res.status(400).send("This product's formula references a raw material that no longer exists. Please fix the formula before requesting production.");
+                return respondError(400, "This product's formula references a raw material that no longer exists. Please fix the formula before requesting production.");
             }
             const rawMaterialQuantity = (formula.percentage / 100) * productionQuantity;
 
@@ -1153,9 +1192,12 @@ exports.createProductionRequest = async (req, res) => {
             console.log(`Raw material ${rawMaterial.name} for ${productName}: needed=${rawMaterialQuantity}, available=${rawMaterial.stock}`);
 
             // Stock can never go negative (adjustStock throws), so a shortfall here would
-            // otherwise surface as an opaque 500. Collect shortages for a clear 400 instead.
+            // otherwise surface as an opaque 500. Collect shortages for a clear message.
             if (rawMaterial.stock < rawMaterialQuantity) {
-                shortages.push(`${rawMaterial.name} (need ${rawMaterialQuantity}, have ${rawMaterial.stock})`);
+                shortages.push(
+                    `${rawMaterial.name}: butuh ${roundQty(rawMaterialQuantity)}, tersedia ${roundQty(rawMaterial.stock)} ` +
+                    `(kurang ${roundQty(rawMaterialQuantity - rawMaterial.stock)})`
+                );
             }
 
             rawMaterialsData.push({
@@ -1166,7 +1208,13 @@ exports.createProductionRequest = async (req, res) => {
 
         if (shortages.length > 0) {
             await transaction.rollback();
-            return res.status(400).send('Insufficient raw material stock for: ' + shortages.join('; '));
+            // This is the single most common failure in the whole PPIC flow, so name the
+            // shortfall precisely and point at the next action. respondError sends the user
+            // back to the request-production page, where the short materials are flagged and
+            // the "Request Raw Material" button is waiting for them.
+            return respondError(400,
+                'Stok bahan baku belum cukup untuk request produksi ini — ' + shortages.join('; ') +
+                '. Ajukan Request Raw Material untuk bahan yang kurang, lalu ulangi request produksi setelah barang diterima.');
         }
         
         // Create production request
@@ -1298,38 +1346,52 @@ exports.createProductionRequest = async (req, res) => {
             }
         }
 
-        // Check if all products in the order have production requests
+        // Check if all products in the order have production requests.
+        // Both reads MUST run inside the transaction: the ProductionRequest row created
+        // above is still uncommitted, so a query outside the transaction cannot see it
+        // and `allProductsHaveRequests` was always false — the order never moved to
+        // 'On Production' on the request that actually completed the set.
         const orderWithItems = await Order.findByPk(orderId, {
             include: [{
                 model: OrderItem,
                 include: [Product]
-            }]
+            }],
+            transaction
         });
 
         // Get all production requests for this order
         const allProductRequests = await ProductionRequest.findAll({
-            where: { orderId }
+            where: { orderId },
+            transaction
         });
 
-        // Create a set of unique product names that have production requests
-        const uniqueProductsInRequests = new Set(allProductRequests.map(pr => pr.product));
-        
-        // Check if each product in the order has a production request
-        // We only update the order status if ALL products have requests
-        const allProductsHaveRequests = orderWithItems.OrderItems.every(item => 
+        // Create a set of unique product names that have production requests.
+        // Declined requests don't count — the order still needs a live one for that product.
+        const uniqueProductsInRequests = new Set(
+            allProductRequests
+                .filter(pr => pr.status !== ORDER_STATUS.DECLINED)
+                .map(pr => pr.product)
+        );
+
+        // Check if each product in the order has a production request.
+        // Skip items whose product row was deleted so this can't throw on `.Product.name`.
+        const orderProducts = (orderWithItems?.OrderItems || []).filter(item => item.Product);
+        const allProductsHaveRequests = orderProducts.length > 0 && orderProducts.every(item =>
             uniqueProductsInRequests.has(item.Product.name)
         );
 
-        // Only update order status if all products have requests
-        if (allProductsHaveRequests) {
+        // Only advance the order when every product is covered, and only from 'Pending' —
+        // never write the status blindly, or a re-request could drag an order that has
+        // already reached 'Production Completed' back into production.
+        if (allProductsHaveRequests && orderWithItems.status === ORDER_STATUS.PENDING) {
             await Order.update(
-                { status: 'On Production' },
+                { status: ORDER_STATUS.ON_PRODUCTION },
                 { where: { id: orderId }, transaction }
             );
-        } else {
-            console.log(`Order ${orderId} status not updated to 'On Production' yet because not all products have production requests.`);
+        } else if (!allProductsHaveRequests) {
+            console.log(`Order ${orderId} not yet 'On Production': not all products have a production request.`);
             console.log(`Products with requests: ${Array.from(uniqueProductsInRequests).join(', ')}`);
-            console.log(`All products in order: ${orderWithItems.OrderItems.map(item => item.Product.name).join(', ')}`);
+            console.log(`All products in order: ${orderProducts.map(item => item.Product.name).join(', ')}`);
         }
 
         await transaction.commit();

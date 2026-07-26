@@ -103,7 +103,12 @@ exports.getScheduleReworkForm = async (req, res) => {
 exports.scheduleRework = async (req, res) => {
     const { startDate, deadlineDate, quantity, tanks, stirSequences } = req.body;
 
-    const transaction = await sequelize.transaction();
+    // NOTE: do NOT open a transaction here. The actual writes below run inside a
+    // managed `sequelize.transaction(async t => ...)` block, which commits/rolls back
+    // on its own. A second transaction opened here was never finished, so every early
+    // return (missing raw material, not enough stock, tank too small) and every error
+    // leaked one pooled connection permanently — a handful of failed rework attempts
+    // exhausted the pool and the whole app stopped serving DB-backed pages.
 
     try {
         // First get all required data without transaction
@@ -124,6 +129,44 @@ exports.scheduleRework = async (req, res) => {
             return res.status(404).send('Complain item not found');
         }
 
+        // Re-render helper so every validation failure below looks the same to the user
+        // instead of leaking a raw Sequelize message.
+        const renderError = async (message) => res.status(400).render('production/scheduleRework', {
+            error: message,
+            complainItem,
+            complainItemsRawMaterials: complainItem.ComplainItemRawMaterials,
+            tanks: await Tank.findAll(),
+            userRole: req.user.role,
+            path: '/production/scheduleRework'
+        });
+
+        // Don't schedule the same rework twice: once ComplainRework rows exist the raw
+        // material has already been consumed, so a re-submit would consume it again.
+        const existingRework = await ComplainRework.count({ where: { complainItemId: complainItem.id } });
+        if (existingRework > 0) {
+            return renderError('This complaint item has already been scheduled for rework.');
+        }
+
+        // Validate the form input. Without this an omitted tank list reaches
+        // Tank.findAll({ where: { id: undefined } }) and surfaces as an opaque
+        // 'WHERE parameter "id" has invalid "undefined" value' error page.
+        const tankIds = Array.isArray(tanks) ? tanks : (tanks != null ? [tanks] : []);
+        if (tankIds.length === 0) {
+            return renderError('Please select at least one tank for the rework.');
+        }
+        const reworkQuantity = parseFloat(quantity);
+        if (!Number.isFinite(reworkQuantity) || reworkQuantity <= 0) {
+            return renderError('Please enter a valid rework quantity.');
+        }
+        if (!startDate || !deadlineDate) {
+            return renderError('Please provide both a start date and a deadline date.');
+        }
+        if (new Date(deadlineDate) < new Date(startDate)) {
+            return renderError('The deadline date cannot be earlier than the start date.');
+        }
+        // stirSequences is indexed per tank below; normalize so a missing value can't throw.
+        const stirSeq = Array.isArray(stirSequences) ? stirSequences : (stirSequences != null ? [stirSequences] : []);
+
         // Get raw materials from complain item
         const rawMaterials = complainItem.ComplainItemRawMaterials.map(cirm => ({
             name: cirm.rawMaterialName,
@@ -137,36 +180,29 @@ exports.scheduleRework = async (req, res) => {
             });
 
             if (!material) {
-                return res.status(400).render('production/scheduleRework', {
-                    error: `Raw material not found: ${rawMaterial.name}`,
-                    complainItem,
-                    complainItemsRawMaterials: complainItem.ComplainItemRawMaterials,
-                    tanks: await Tank.findAll(),
-                    userRole: req.user.role,
-                    path: '/production/scheduleRework'
-                });
+                return renderError(`Raw material not found: ${rawMaterial.name}`);
             }
 
             if (material.stock < rawMaterial.quantity) {
-                return res.status(400).render('production/scheduleRework', {
-                    error: `Not enough stock for raw material: ${rawMaterial.name}`,
-                    complainItem,
-                    complainItemsRawMaterials: complainItem.ComplainItemRawMaterials,
-                    tanks: await Tank.findAll(),
-                    userRole: req.user.role,
-                    path: '/production/scheduleRework'
-                });
+                return renderError(
+                    `Not enough stock for raw material "${rawMaterial.name}": ` +
+                    `need ${rawMaterial.quantity}, have ${material.stock}. ` +
+                    `Ask PPIC to raise a purchase request for this material first.`
+                );
             }
         }
 
         // Validate tank capacity and create rework splits
-        const selectedTanks = await Tank.findAll({ where: { id: tanks } });
+        const selectedTanks = await Tank.findAll({ where: { id: tankIds } });
+        if (selectedTanks.length === 0) {
+            return renderError('The selected tank(s) could not be found.');
+        }
         let totalReworkCapacity = 0;
 
         const reworkSplits = [];
 
         selectedTanks.forEach((tank, index) => {
-            const stirCount = parseInt(stirSequences[index]) || 1;
+            const stirCount = parseInt(stirSeq[index]) || 1;
             const tankCapacity = tank.volume * stirCount;
             totalReworkCapacity += tankCapacity;
 
@@ -179,19 +215,15 @@ exports.scheduleRework = async (req, res) => {
             }
         });
 
-        if (totalReworkCapacity < quantity) {
-            return res.status(400).render('production/scheduleRework', {
-                error: 'Selected tanks do not have enough capacity for the rework quantity',
-                complainItem,
-                complainItemsRawMaterials: complainItem.ComplainItemRawMaterials,
-                tanks: await Tank.findAll(),
-                userRole: req.user.role,
-                path: '/production/scheduleRework'
-            });
+        if (totalReworkCapacity < reworkQuantity) {
+            return renderError(
+                `Selected tanks hold ${totalReworkCapacity}L in total, which is not enough for ` +
+                `the rework quantity of ${reworkQuantity}. Select a larger tank or add more stir sequences.`
+            );
         }
 
         // Start transaction only for database modifications
-        let remainingQuantity = quantity;
+        let remainingQuantity = reworkQuantity;
 
         // Start transaction for database modifications
         await sequelize.transaction(async (t) => {
@@ -229,9 +261,10 @@ exports.scheduleRework = async (req, res) => {
                     });
                     
                     if (material) {
-                        const proportionalQuantity = (cirm.quantity / quantity) * actualQuantity;
-                        material.stock -= proportionalQuantity;
-                        await material.save({ transaction: t });
+                        const proportionalQuantity = (cirm.quantity / reworkQuantity) * actualQuantity;
+                        // Go through the central helper so the stock can never go negative
+                        // and the rounding matches every other stock mutation.
+                        await adjustStock(RawMaterial, material.id, -proportionalQuantity, { transaction: t });
 
                         // Create outbound record for raw material usage
                         await Outbound.create({

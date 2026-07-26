@@ -7,6 +7,7 @@ const Inbound = require('../models/inbound');
 const { Op } = require('sequelize');
 const sequelize = require('../config/database');
 const { adjustStock, roundQty } = require('../utils/stock');
+const { REQUEST_STATUS, QC_STATUS } = require('../utils/statuses');
 
 exports.getPackagingRequests = async (req, res) => {
     try {
@@ -348,21 +349,32 @@ exports.updatePackagingStock = async (req, res) => {
 
         if (!requestVendor) {
             await transaction.rollback();
-            return res.status(404).send({ error: 'Request vendor not found' });
+            return res.status(404).json({ success: false, message: 'Request vendor not found' });
+        }
+
+        // Idempotency guard: never add the same delivery to stock twice. Without this a
+        // double-click or refresh re-ran the block and inflated packaging stock again,
+        // plus wrote a duplicate Inbound row.
+        if (requestVendor.status === REQUEST_STATUS.COMPLETED) {
+            await transaction.rollback();
+            return res.status(400).json({
+                success: false,
+                message: 'This delivery has already been received into stock.'
+            });
         }
 
         const packaging = await Packaging.findByPk(requestVendor.PackagingRequest.packagingId, { transaction });
         if (!packaging) {
             await transaction.rollback();
-            return res.status(404).send({ error: 'Packaging not found' });
+            return res.status(404).json({ success: false, message: 'Packaging not found' });
         }
 
-        const parsedRejectQty = parseInt(rejectQuantity);
+        const parsedRejectQty = parseInt(rejectQuantity, 10);
 
         // Tentukan berapa banyak unit yang benar-benar masuk stok (stockDelta).
         let stockDelta = 0;
 
-        if (requestVendor.qcStatus === 'Pass') {
+        if (requestVendor.qcStatus === QC_STATUS.PASS) {
             if (requestVendor.rejectQuantity > 0) {
                 stockDelta = requestVendor.rejectQuantity;
                 requestVendor.splitQuantity += requestVendor.rejectQuantity;
@@ -370,10 +382,17 @@ exports.updatePackagingStock = async (req, res) => {
             } else {
                 stockDelta = requestVendor.splitQuantity;
             }
-        } else if (requestVendor.qcStatus === 'Reject Sebagian') {
+        } else if (requestVendor.qcStatus === QC_STATUS.REJECT_PARTIAL) {
             if (!rejectQuantity) {
                 await transaction.rollback();
-                return res.status(400).send({ error: 'Reject quantity is required for partially rejected items' });
+                return res.status(400).json({ success: false, message: 'Reject quantity is required for partially rejected items' });
+            }
+            if (!Number.isInteger(parsedRejectQty) || parsedRejectQty < 0 || parsedRejectQty > requestVendor.splitQuantity + requestVendor.rejectQuantity) {
+                await transaction.rollback();
+                return res.status(400).json({
+                    success: false,
+                    message: `Reject quantity must be a whole number between 0 and ${requestVendor.splitQuantity + requestVendor.rejectQuantity}.`
+                });
             }
 
             if (requestVendor.rejectQuantity > 0) {
@@ -389,8 +408,18 @@ exports.updatePackagingStock = async (req, res) => {
                 requestVendor.rejectQuantity = parsedRejectQty;
                 requestVendor.splitQuantity -= parsedRejectQty;
             }
-        } else if (requestVendor.status === 'No Return') {
+        } else if (requestVendor.status === REQUEST_STATUS.NO_RETURN) {
             stockDelta = requestVendor.splitQuantity;
+        } else {
+            // QC still Pending, or Fail with no Return/No-Return decision: there is nothing
+            // to book in. Previously this fell through, marked the row Completed and wrote an
+            // Inbound row of 0 — closing the delivery without ever receiving it.
+            await transaction.rollback();
+            return res.status(400).json({
+                success: false,
+                message: `Cannot receive this delivery into stock while its QC status is '${requestVendor.qcStatus || 'Pending'}'. ` +
+                    `Wait for QC to pass it, or record a Return / No Return decision first.`
+            });
         }
 
         // Update stok packaging (integer unit) secara atomic dengan lock.
@@ -398,7 +427,7 @@ exports.updatePackagingStock = async (req, res) => {
             await adjustStock(Packaging, packaging.id, stockDelta, { transaction, integer: true });
         }
 
-        requestVendor.status = 'Completed';
+        requestVendor.status = REQUEST_STATUS.COMPLETED;
         await requestVendor.save({ transaction });
 
         // Create inbound record — kuantitas = jumlah unit yang benar-benar masuk stok.
@@ -411,12 +440,12 @@ exports.updatePackagingStock = async (req, res) => {
             quantity: Math.round(stockDelta),
             expiredDate: requestVendor.expiredDate,
             type: 'Packaging',
-            reason: requestVendor.qcStatus === 'Pass' ? 'Lolos QC' : 'Tolak Beberapa',
+            reason: requestVendor.qcStatus === QC_STATUS.PASS ? 'Lolos QC' : 'Tolak Beberapa',
             notes: `QC Status: ${requestVendor.qcStatus}`
         }, { transaction });
 
         await transaction.commit();
-        res.json({ success: true, status: 'Completed' });
+        res.json({ success: true, status: REQUEST_STATUS.COMPLETED });
     } catch (error) {
         await transaction.rollback();
         console.error('Error updating packaging stock:', error);

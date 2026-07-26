@@ -17,6 +17,7 @@ const OrderItem = require('../models/orderItem');
 const Outbound = require('../models/outbound'); // Added Outbound model
 const User = require('../models/user'); // Add User model import
 const { adjustStock, roundQty } = require('../utils/stock');
+const { REQUEST_STATUS, QC_STATUS } = require('../utils/statuses');
 
 exports.getRawMaterialRequests = async (req, res) => {
     try {
@@ -477,7 +478,19 @@ exports.updateRawMaterialStock = async (req, res) => {
 
         if (!requestVendor) {
             await transaction.rollback();
-            return res.status(404).send({ error: 'Request vendor not found' });
+            return res.status(404).json({ success: false, message: 'Request vendor not found' });
+        }
+
+        // Idempotency guard: never add the same delivery to stock twice. Without this a
+        // double-click or page refresh re-ran the whole block and inflated raw-material
+        // stock by the delivered quantity again, plus wrote a duplicate Inbound row.
+        // (Mirrors the guard in productionRequestController.updateStock.)
+        if (requestVendor.status === REQUEST_STATUS.COMPLETED) {
+            await transaction.rollback();
+            return res.status(400).json({
+                success: false,
+                message: 'This delivery has already been received into stock.'
+            });
         }
 
         const rawMaterial = await RawMaterial.findOne({
@@ -487,7 +500,7 @@ exports.updateRawMaterialStock = async (req, res) => {
 
         if (!rawMaterial) {
             await transaction.rollback();
-            return res.status(404).send({ error: 'Raw material not found' });
+            return res.status(404).json({ success: false, message: 'Raw material not found' });
         }
 
         const parsedRejectQty = parseFloat(rejectQuantity);
@@ -496,21 +509,32 @@ exports.updateRawMaterialStock = async (req, res) => {
         // Tentukan berapa banyak yang benar-benar masuk stok (stockDelta).
         let stockDelta = 0;
 
-        if (requestVendor.qcStatus === 'Pass') {
+        if (requestVendor.qcStatus === QC_STATUS.PASS) {
             if (requestVendor.rejectQuantity > 0) {
                 stockDelta = requestVendor.rejectQuantity;
                 requestVendor.splitQuantity += requestVendor.rejectQuantity;
                 requestVendor.rejectQuantity = 0;
             } else if (realQuantity) {
+                if (!Number.isFinite(parsedRealQty) || parsedRealQty <= 0) {
+                    await transaction.rollback();
+                    return res.status(400).json({ success: false, message: 'Received quantity must be a positive number.' });
+                }
                 stockDelta = parsedRealQty;
                 requestVendor.splitQuantity = parsedRealQty;
             } else {
                 stockDelta = requestVendor.splitQuantity;
             }
-        } else if (requestVendor.qcStatus === 'Reject Sebagian') {
+        } else if (requestVendor.qcStatus === QC_STATUS.REJECT_PARTIAL) {
             if (!rejectQuantity) {
                 await transaction.rollback();
-                return res.status(400).send({ error: 'Reject quantity is required for partially rejected items' });
+                return res.status(400).json({ success: false, message: 'Reject quantity is required for partially rejected items' });
+            }
+            if (!Number.isFinite(parsedRejectQty) || parsedRejectQty < 0 || parsedRejectQty > requestVendor.splitQuantity + requestVendor.rejectQuantity) {
+                await transaction.rollback();
+                return res.status(400).json({
+                    success: false,
+                    message: `Reject quantity must be between 0 and ${requestVendor.splitQuantity + requestVendor.rejectQuantity}.`
+                });
             }
 
             if (requestVendor.rejectQuantity > 0) {
@@ -526,8 +550,18 @@ exports.updateRawMaterialStock = async (req, res) => {
                 requestVendor.rejectQuantity = parsedRejectQty;
                 requestVendor.splitQuantity -= parsedRejectQty;
             }
-        } else if (requestVendor.status === 'No Return') {
+        } else if (requestVendor.status === REQUEST_STATUS.NO_RETURN) {
             stockDelta = requestVendor.splitQuantity;
+        } else {
+            // Anything else (QC still Pending, or Fail without a No-Return decision) has no
+            // quantity to book in. Previously this fell through, marked the row Completed and
+            // wrote an Inbound row of 0 — closing the delivery without ever receiving it.
+            await transaction.rollback();
+            return res.status(400).json({
+                success: false,
+                message: `Cannot receive this delivery into stock while its QC status is '${requestVendor.qcStatus || 'Pending'}'. ` +
+                    `Wait for QC to pass it, or record a Return / No Return decision first.`
+            });
         }
 
         // Update stok secara atomic dengan lock (lewat helper terpusat).
@@ -535,7 +569,7 @@ exports.updateRawMaterialStock = async (req, res) => {
             await adjustStock(RawMaterial, rawMaterial.id, stockDelta, { transaction });
         }
 
-        requestVendor.status = 'Completed';
+        requestVendor.status = REQUEST_STATUS.COMPLETED;
         await requestVendor.save({ transaction });
 
         // Create inbound record — kuantitas = jumlah yang benar-benar masuk stok.
@@ -548,14 +582,14 @@ exports.updateRawMaterialStock = async (req, res) => {
             quantity: roundQty(stockDelta),
             expiredDate: requestVendor.expiredDate,
             type: 'Raw Material',
-            reason: requestVendor.qcStatus === 'Pass' ? 'Lolos QC' : 'Tolak Beberapa',
+            reason: requestVendor.qcStatus === QC_STATUS.PASS ? 'Lolos QC' : 'Tolak Beberapa',
             notes: `QC Status: ${requestVendor.qcStatus}`
         }, { transaction });
 
         await transaction.commit();
 
         // Send notification if status is Fail
-        if (requestVendor.qcStatus === 'Reject Sebagian') {
+        if (requestVendor.qcStatus === QC_STATUS.REJECT_PARTIAL) {
             const rawMaterialRequest = await RawMaterialRequest.findByPk(requestVendor.rawMaterialRequestId);
             if (rawMaterialRequest) {
                 req.app.locals.sendNotification({

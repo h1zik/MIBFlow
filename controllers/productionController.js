@@ -88,9 +88,25 @@ exports.scheduleProduction = async (req, res) => {
             return res.status(404).send('Production request not found');
         }
 
-        // Debug raw materials structure
-        console.log('Raw Materials Structure:', JSON.stringify(productionRequest.ProductionRequestRawMaterials[0], null, 2));
-        
+        // Idempotency guard: once this request has been scheduled, Production rows exist.
+        // Re-POSTing (double-click, refresh, back-then-resubmit) used to create a second
+        // full set of batches for one real production, each of which could then be
+        // completed via updateStock — adding the product stock twice.
+        if (productionRequest.status !== PRODUCTION_STATUS.PENDING &&
+            productionRequest.status !== PRODUCTION_STATUS.APPROVED) {
+            await transaction.rollback();
+            return res.status(409).render('production/schedule', {
+                error: `This production request is already '${productionRequest.status}' and cannot be scheduled again.`,
+                productionRequest,
+                rawMaterials: productionRequest.ProductionRequestRawMaterials,
+                tanks: await Tank.findAll(),
+                userRole: req.user.role,
+                deadlineDate: null,
+                product: await Product.findOne({ where: { name: productionRequest.product } }),
+                path: '/production/schedule'
+            });
+        }
+
         // Extract form data
         const { startDate, deadlineDate, quantity, selectedTanks, stirSequences } = req.body;
         
@@ -152,6 +168,28 @@ exports.scheduleProduction = async (req, res) => {
             });
         }
 
+        // Validate the schedule dates. Both columns are NOT NULL, so an empty date used to
+        // surface as a raw SQL error page, and nothing stopped a deadline before the start.
+        const renderScheduleError = async (message, status = 400) => res.status(status).render('production/schedule', {
+            error: message,
+            productionRequest,
+            rawMaterials: productionRequest.ProductionRequestRawMaterials,
+            tanks: await Tank.findAll(),
+            userRole: req.user.role,
+            deadlineDate: productionRequest.Order ? productionRequest.Order.deadline : null,
+            product,
+            path: '/production/schedule'
+        });
+
+        if (!startDate || !deadlineDate || isNaN(new Date(startDate)) || isNaN(new Date(deadlineDate))) {
+            await transaction.rollback();
+            return renderScheduleError('Please provide a valid start date and deadline date.');
+        }
+        if (new Date(deadlineDate) < new Date(startDate)) {
+            await transaction.rollback();
+            return renderScheduleError('The deadline date cannot be earlier than the start date.');
+        }
+
         // stirSequences is indexed per tank below; normalize so a missing value can't throw.
         const stirSeq = Array.isArray(stirSequences) ? stirSequences : (stirSequences != null ? [stirSequences] : []);
 
@@ -162,6 +200,33 @@ exports.scheduleProduction = async (req, res) => {
             },
             transaction
         });
+
+        if (tanks.length === 0) {
+            await transaction.rollback();
+            return renderScheduleError('The selected tank(s) could not be found.');
+        }
+
+        // A tank is a physical vessel: it cannot hold two unfinished batches whose date
+        // windows overlap. Nothing checked this before, so the same tank could be booked
+        // by several concurrent productions.
+        const conflicting = await Production.findAll({
+            where: {
+                status: { [Op.notIn]: [PRODUCTION_STATUS.COMPLETED, 'Quarantined'] },
+                startDate: { [Op.lte]: new Date(deadlineDate) },
+                deadlineDate: { [Op.gte]: new Date(startDate) },
+            },
+            include: [{ model: Tank, where: { id: tanks.map(t => t.id) }, attributes: ['id', 'name'], required: true }],
+            transaction
+        });
+        if (conflicting.length > 0) {
+            await transaction.rollback();
+            const busy = [...new Set(conflicting.flatMap(p => (p.Tanks || []).map(t => t.name)))].join(', ');
+            return renderScheduleError(
+                `Tank ${busy} is already booked by an unfinished production in this date range. ` +
+                `Pick another tank or a different window.`,
+                409
+            );
+        }
 
         // Calculate total production capacity
         let totalProductionCapacity = 0;
@@ -288,10 +353,13 @@ exports.scheduleProduction = async (req, res) => {
                 const production = await Production.create({
                     startDate,
                     deadlineDate,
-                    status: 'Pending',
+                    // A freshly scheduled batch is 'Scheduled', not 'Pending'. This used to
+                    // write 'Pending', which meant the QC dashboard's "Upcoming Processes"
+                    // panel — filtered on status 'Scheduled' — was permanently empty.
+                    status: PRODUCTION_STATUS.SCHEDULED,
                     quantity: actualQuantity,
                     productId: product.id,
-                    productionRequestId: productionRequest.id,  
+                    productionRequestId: productionRequest.id,
                     stirSequence: sequenceNumber, // Use the sequence number for this tank
                     formula: productionRequest.formula // Forward the formula from ProductionRequest
                 }, { transaction });
@@ -307,7 +375,7 @@ exports.scheduleProduction = async (req, res) => {
         }
 
         // Update the status of the production request
-        productionRequest.status = 'Scheduled';
+        productionRequest.status = PRODUCTION_STATUS.SCHEDULED;
         await productionRequest.save({ transaction });
 
         await transaction.commit();

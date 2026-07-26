@@ -32,9 +32,17 @@ const PRODUCTION_STATUS = Object.freeze({
     IN_PRODUCTION: 'In Production',
     PRINTED: 'Printed',
     COMPLETED: 'Completed',
+    QUARANTINED: 'Quarantined',
     APPROVED: 'Approved',
     DECLINED: 'Declined',
 });
+
+// Status Production/ProductionRequest yang sudah selesai (tidak boleh diubah lagi).
+const TERMINAL_PRODUCTION_STATUSES = Object.freeze([
+    PRODUCTION_STATUS.COMPLETED,
+    PRODUCTION_STATUS.QUARANTINED,
+    PRODUCTION_STATUS.DECLINED,
+]);
 
 // Status request raw material / packaging (request & vendor split)
 const REQUEST_STATUS = Object.freeze({
@@ -83,6 +91,120 @@ const ACTIVE_PRODUCTION_ORDER_STATUSES = Object.freeze([
     ORDER_STATUS.PRODUCTION_COMPLETED,
 ]);
 
+/**
+ * Transisi status Order yang sah.
+ *
+ * Sebelumnya setiap handler menulis `order.status = '...'` tanpa melihat status
+ * sekarang, sehingga order yang sudah 'Delivered' masih bisa di-Decline, dan
+ * "Mark as Paid" bisa memundurkan 'Ready to Deliver' kembali ke 'Paid' sampai
+ * order hilang dari antrean gudang. Semua perpindahan status order sekarang lewat
+ * `assertOrderTransition` / `canOrderTransition`.
+ *
+ * Catatan TOP: order TOP (bayar N hari setelah kirim) SAH berpindah
+ * 'Approved' → 'Ready to Deliver' tanpa melunasi lebih dulu. Yang dijaga di
+ * financeController adalah order non-TOP (CBD/DP) yang harus lunas dulu.
+ */
+const ORDER_TRANSITIONS = Object.freeze({
+    [ORDER_STATUS.PENDING]: [
+        ORDER_STATUS.ON_PRODUCTION,
+        ORDER_STATUS.APPROVED,
+        ORDER_STATUS.PARTIALLY_DELIVERED,
+        ORDER_STATUS.DECLINED,
+    ],
+    [ORDER_STATUS.ON_PRODUCTION]: [
+        ORDER_STATUS.PRODUCTION_COMPLETED,
+        ORDER_STATUS.PENDING, // request produksi dibatalkan → kembali ke antrean PPIC
+        ORDER_STATUS.DECLINED,
+    ],
+    [ORDER_STATUS.PRODUCTION_COMPLETED]: [
+        ORDER_STATUS.APPROVED,
+        ORDER_STATUS.PARTIALLY_DELIVERED,
+        ORDER_STATUS.DECLINED,
+    ],
+    [ORDER_STATUS.APPROVED]: [
+        ORDER_STATUS.PAID,
+        ORDER_STATUS.READY_TO_DELIVER,
+        ORDER_STATUS.PARTIALLY_DELIVERED,
+        ORDER_STATUS.DECLINED,
+    ],
+    [ORDER_STATUS.PARTIALLY_DELIVERED]: [
+        ORDER_STATUS.APPROVED, // sisa pengiriman sudah lengkap
+        ORDER_STATUS.PAID,
+        ORDER_STATUS.READY_TO_DELIVER,
+        ORDER_STATUS.PARTIALLY_DELIVERED,
+        ORDER_STATUS.DECLINED,
+    ],
+    [ORDER_STATUS.PAID]: [
+        ORDER_STATUS.READY_TO_DELIVER,
+        ORDER_STATUS.PARTIALLY_DELIVERED,
+        ORDER_STATUS.DECLINED,
+    ],
+    [ORDER_STATUS.READY_TO_DELIVER]: [
+        ORDER_STATUS.ON_DELIVERY,
+        ORDER_STATUS.PARTIALLY_DELIVERED,
+    ],
+    [ORDER_STATUS.ON_DELIVERY]: [
+        ORDER_STATUS.DELIVERED,
+        ORDER_STATUS.PARTIALLY_DELIVERED,
+    ],
+    // Terminal
+    [ORDER_STATUS.DELIVERED]: [],
+    [ORDER_STATUS.DECLINED]: [],
+});
+
+const canOrderTransition = (from, to) => {
+    if (from === to) return true; // menulis status yang sama = no-op, selalu aman
+    return (ORDER_TRANSITIONS[from] || []).includes(to);
+};
+
+/**
+ * Lempar error deskriptif bila perpindahan status tidak sah.
+ * @throws {Error} dengan properti `statusCode = 409` supaya handler bisa membalas rapi.
+ */
+const assertOrderTransition = (from, to) => {
+    if (canOrderTransition(from, to)) return;
+    const err = new Error(`Order berstatus '${from}' tidak bisa dipindah ke '${to}'.`);
+    err.statusCode = 409;
+    throw err;
+};
+
+/**
+ * Transisi status PO vendor (RawMaterialRequestVendor / PackagingRequestVendor).
+ * Sebelumnya Finance bisa langsung membayar PO yang belum pernah disetujui karena
+ * urutannya hanya dijaga oleh tombol di UI, bukan oleh server.
+ */
+const VENDOR_PO_TRANSITIONS = Object.freeze({
+    [REQUEST_STATUS.PENDING]: [REQUEST_STATUS.APPROVED, REQUEST_STATUS.DECLINED],
+    [REQUEST_STATUS.APPROVED]: [REQUEST_STATUS.PAID, 'On Delivery', REQUEST_STATUS.DECLINED],
+    [REQUEST_STATUS.PAID]: ['On Delivery', REQUEST_STATUS.DECLINED],
+    'On Delivery': [REQUEST_STATUS.RECEIVED, REQUEST_STATUS.QC_TESTING],
+    [REQUEST_STATUS.RECEIVED]: [REQUEST_STATUS.QC_TESTING, REQUEST_STATUS.COMPLETED, REQUEST_STATUS.QUARANTINED],
+    [REQUEST_STATUS.QC_TESTING]: [
+        REQUEST_STATUS.COMPLETED,
+        REQUEST_STATUS.QUARANTINED,
+        REQUEST_STATUS.RETURNED,
+        REQUEST_STATUS.NO_RETURN,
+    ],
+    [REQUEST_STATUS.QUARANTINED]: [REQUEST_STATUS.RETURNED, REQUEST_STATUS.NO_RETURN, REQUEST_STATUS.DESTROYED],
+    [REQUEST_STATUS.NO_RETURN]: [REQUEST_STATUS.COMPLETED],
+    [REQUEST_STATUS.RETURNED]: [],
+    [REQUEST_STATUS.DESTROYED]: [],
+    [REQUEST_STATUS.COMPLETED]: [],
+    [REQUEST_STATUS.DECLINED]: [],
+});
+
+const canVendorPoTransition = (from, to) => {
+    if (from === to) return true;
+    return (VENDOR_PO_TRANSITIONS[from] || []).includes(to);
+};
+
+const assertVendorPoTransition = (from, to) => {
+    if (canVendorPoTransition(from, to)) return;
+    const err = new Error(`PO vendor berstatus '${from}' tidak bisa dipindah ke '${to}'.`);
+    err.statusCode = 409;
+    throw err;
+};
+
 module.exports = {
     ORDER_STATUS,
     PRODUCTION_STATUS,
@@ -90,4 +212,11 @@ module.exports = {
     QC_STATUS,
     COMPLAIN_STATUS,
     ACTIVE_PRODUCTION_ORDER_STATUSES,
+    TERMINAL_PRODUCTION_STATUSES,
+    ORDER_TRANSITIONS,
+    canOrderTransition,
+    assertOrderTransition,
+    VENDOR_PO_TRANSITIONS,
+    canVendorPoTransition,
+    assertVendorPoTransition,
 };
