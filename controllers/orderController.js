@@ -27,7 +27,12 @@ const PackagingVendor = require('../models/packagingVendor');
 const ProductCustomer = require('../models/productCustomer'); // Import ProductCustomer model
 const OrderConsumable = require('../models/orderConsumable');
 const { adjustStock, roundQty } = require('../utils/stock');
-const { ACTIVE_PRODUCTION_ORDER_STATUSES } = require('../utils/statuses');
+const {
+    ACTIVE_PRODUCTION_ORDER_STATUSES,
+    ORDER_STATUS,
+    assertOrderTransition,
+    canOrderTransition,
+} = require('../utils/statuses');
 
 exports.createOrderForm = async (req, res) => {
     try {
@@ -48,7 +53,7 @@ exports.createOrderForm = async (req, res) => {
         });
     } catch (error) {
         console.error('Error fetching data for order form:', error);
-        res.status(400).send(error);
+        res.status(400).send('Something went wrong. Please try again.');
     }
 };
 
@@ -426,7 +431,7 @@ exports.addCustomer = async (req, res) => {
         res.redirect('/dashboard/marketing');
     } catch (error) {
         console.error('Error adding customer:', error);
-        res.status(400).send(error);
+        res.status(400).send('Something went wrong. Please try again.');
     }
 };
 
@@ -441,7 +446,8 @@ exports.checkStock = async (req, res) => {
             res.status(400).send({ message: 'Stock not available' });
         }
     } catch (error) {
-        res.status(400).send(error);
+        console.error('Request failed:', error);
+        res.status(400).send('Something went wrong. Please try again.');
     }
 };
 
@@ -455,7 +461,8 @@ exports.getOrders = async (req, res) => {
             path: '/dashboard/ppic'
         });
     } catch (error) {
-        res.status(400).send(error);
+        console.error('Request failed:', error);
+        res.status(400).send('Something went wrong. Please try again.');
     }
 };
 
@@ -708,42 +715,9 @@ exports.getPpicDashboardData = async (req, res) => {
 };
 
 
-exports.assignVendor = async (req, res) => {
-    const { id } = req.params;
-    const { vendorId } = req.body;
-
-    try {
-        const request = await RawMaterialRequest.findByPk(id);
-        if (!request) {
-            return res.status(404).send({ error: 'Request not found' });
-        }
-
-        request.vendorId = vendorId;
-        request.status = 'Vendor Assigned';
-        await request.save();
-        res.redirect('/dashboard/ppic');
-    } catch (error) {
-        console.error('Error assigning vendor:', error);
-        res.status(400).send(error);
-    }
-};
-
-exports.forwardRawMaterialRequestToFinance = async (req, res) => {
-    const { id } = req.params;
-
-    try {
-        const request = await RawMaterialRequest.findByPk(id);
-        if (!request) {
-            return res.status(404).send({ error: 'Request not found' });
-        }
-
-        request.status = 'Vendor Assigned';
-        await request.save();
-        res.redirect('/dashboard/ppic');
-    } catch (error) {
-        res.status(400).send(error);
-    }
-};
+// REMOVED: assignVendor / forwardRawMaterialRequestToFinance — unused duplicates of the
+// dead-end handlers deleted from rawMaterialRequestController (see the note there). Neither
+// was mounted on a route or referenced by a view.
 
 exports.getMarketingOrders = async (req, res) => {
     try {
@@ -986,7 +960,7 @@ exports.getRAndDOrders = async (req, res) => {
         });
     } catch (error) {
         console.error('Error fetching orders, formula requests, and TDS/MSDS requests:', error);
-        res.status(400).send(error);
+        res.status(400).send('Something went wrong. Please try again.');
     }
 };
 
@@ -1014,7 +988,7 @@ exports.uploadFormula = async (req, res) => {
         res.redirect('/dashboard/rd');
     } catch (error) {
         console.error('Error uploading formula:', error);
-        res.status(400).send(error);
+        res.status(400).send('Something went wrong. Please try again.');
     }
 };
 
@@ -1033,7 +1007,7 @@ exports.declineFormulaRequest = async (req, res) => {
         res.redirect('/dashboard/rd');
     } catch (error) {
         console.error('Error declining formula request:', error);
-        res.status(400).send(error);
+        res.status(400).send('Something went wrong. Please try again.');
     }
 };
 
@@ -1042,14 +1016,17 @@ exports.approveOrder = async (req, res) => {
     const { sentQuantities } = req.body;
 
     try {
-        // Validate order exists and get related data
+        // Validate order exists and get related data.
+        // Order the items explicitly: the quantities posted from the PPIC modal are keyed by
+        // OrderItem id, and a deterministic order keeps the error messages stable too.
         const order = await Order.findByPk(id, {
             include: [
                 {
                     model: OrderItem,
                     include: [Product, Packaging]
                 }
-            ]
+            ],
+            order: [[OrderItem, 'id', 'ASC']]
         });
 
         if (!order) {
@@ -1058,16 +1035,35 @@ exports.approveOrder = async (req, res) => {
         }
 
         // Check if order is already approved
-        if (order.status === 'Approved') {
+        if (order.status === ORDER_STATUS.APPROVED) {
             req.flash('error', 'Order has already been approved');
             return res.redirect('/dashboard/ppic');
         }
 
-        // Validate sent quantities
-        if (!sentQuantities || !Array.isArray(sentQuantities)) {
-            req.flash('error', 'Invalid sent quantities');
+        // Only allow the allocation from a state where it makes sense.
+        if (!canOrderTransition(order.status, ORDER_STATUS.APPROVED)) {
+            req.flash('error',
+                `Order ${order.sonumber} is '${order.status}' and can no longer be approved for delivery.`);
             return res.redirect('/dashboard/ppic');
         }
+
+        // The PPIC modal posts sentQuantities keyed by OrderItem id
+        // (name="sentQuantities[<item.id>]"). It used to post the loop INDEX instead, which
+        // paired each quantity with order.OrderItems[i] and therefore relied on the view's
+        // query and this query returning rows in the same order — neither specified an
+        // ORDER BY. If they ever disagreed, the wrong product's and packaging's stock was
+        // deducted. Keying on the id removes the coupling entirely.
+        if (!sentQuantities || typeof sentQuantities !== 'object') {
+            req.flash('error', 'Enter the number of packaging units to send for each item.');
+            return res.redirect('/dashboard/ppic');
+        }
+
+        // Resolve the entered quantity for an item, tolerating a legacy index-keyed payload.
+        const quantityFor = (orderItem, index) => {
+            const byId = sentQuantities[String(orderItem.id)];
+            if (byId !== undefined) return byId;
+            return Array.isArray(sentQuantities) ? sentQuantities[index] : sentQuantities[String(index)];
+        };
 
         // Validate stock availability for sent quantities
         let allProductsInStock = true;
@@ -1079,10 +1075,11 @@ exports.approveOrder = async (req, res) => {
         // Check product and packaging stock availability
         for (let i = 0; i < order.OrderItems.length; i++) {
             const orderItem = order.OrderItems[i];
-            const sentQuantity = parseInt(sentQuantities[i], 10);
+            const sentQuantity = parseInt(quantityFor(orderItem, i), 10);
 
             if (isNaN(sentQuantity) || sentQuantity < 0 || sentQuantity > orderItem.unit) {
-                req.flash('error', `Invalid sent quantity for ${orderItem.Product.name}`);
+                req.flash('error',
+                    `Enter between 0 and ${orderItem.unit} units for ${orderItem.Product?.name || 'this item'}.`);
                 return res.redirect('/dashboard/ppic');
             }
 
@@ -1177,34 +1174,36 @@ exports.approveOrder = async (req, res) => {
             // Update stocks and order items within transaction
             for (let i = 0; i < order.OrderItems.length; i++) {
                 const orderItem = order.OrderItems[i];
-                const sentQuantity = parseInt(sentQuantities[i], 10);
-                
+                const sentQuantity = parseInt(quantityFor(orderItem, i), 10);
+
                 const product = await Product.findByPk(orderItem.productId, { transaction: t });
 
-            // Calculate product quantity for stock update
-            const productQuantityPerUnit = orderItem.quantity / orderItem.unit;
-            const productQuantity = productQuantityPerUnit * sentQuantity;
+                // Calculate product quantity for stock update
+                const productQuantityPerUnit = orderItem.quantity / orderItem.unit;
+                const productQuantity = productQuantityPerUnit * sentQuantity;
 
-            // Update product stock (stock is always in KG) — atomic, locked, never negative.
-            const stockUpdateQuantity = orderItem.satuan === 'L' ?
-                productQuantity * product.density :
-                productQuantity;
-            await adjustStock(Product, orderItem.productId, -stockUpdateQuantity, { transaction: t });
-
-            // Update packaging stock with the entered units (integer)
-            await adjustStock(Packaging, orderItem.packagingId, -sentQuantity, { transaction: t, integer: true });
-
-            // Update order item with sent quantities (add the input quantity)
-            await OrderItem.update(
-                { 
-                    sentQuantity: sentQuantity, // Just use the input quantity directly
-                    sentUnit: sentQuantity // Keep track of packaging units
-                },
-                { 
-                    where: { id: orderItem.id },
-                    transaction: t 
+                // Update product stock (stock is always in KG) — atomic, locked, never negative.
+                const stockUpdateQuantity = orderItem.satuan === 'L' ?
+                    productQuantity * product.density :
+                    productQuantity;
+                if (stockUpdateQuantity > 0) {
+                    await adjustStock(Product, orderItem.productId, -stockUpdateQuantity, { transaction: t });
                 }
-            );
+
+                // Update packaging stock with the entered units (integer)
+                if (sentQuantity > 0) {
+                    await adjustStock(Packaging, orderItem.packagingId, -sentQuantity, { transaction: t, integer: true });
+                }
+
+                // Record the allocated packaging units. (`sentUnit` used to be written here
+                // too, but no such column exists on OrderItem — Sequelize silently dropped it.)
+                await OrderItem.update(
+                    { sentQuantity },
+                    {
+                        where: { id: orderItem.id },
+                        transaction: t
+                    }
+                );
 
                 // Check if this item is partially delivered (comparing packaging units)
                 if (sentQuantity < orderItem.unit) {
@@ -1213,8 +1212,10 @@ exports.approveOrder = async (req, res) => {
             }
 
             // Update order status based on packaging units
+            const nextStatus = allItemsFullyDelivered ? ORDER_STATUS.APPROVED : ORDER_STATUS.PARTIALLY_DELIVERED;
+            assertOrderTransition(order.status, nextStatus);
             await Order.update(
-                { status: allItemsFullyDelivered ? 'Approved' : 'Partially Delivered' },
+                { status: nextStatus },
                 { where: { id: order.id }, transaction: t }
             );
 
@@ -1226,7 +1227,7 @@ exports.approveOrder = async (req, res) => {
                 type: 'newFinanceOrder',
                 sonumber: order.sonumber,
                 customerName: order.customerName,
-                status: allItemsFullyDelivered ? 'Approved' : 'Partially Delivered',
+                status: nextStatus,
                 audio: 'finance.mp3'
             });
 
@@ -1234,9 +1235,9 @@ exports.approveOrder = async (req, res) => {
             res.redirect('/dashboard/ppic');
         } catch (error) {
             // Rollback transaction on error
-            await t.rollback();
+            if (!t.finished) await t.rollback();
             console.error('Transaction error:', error);
-            const message = /Stok tidak cukup/.test(error.message)
+            const message = /Stok tidak cukup/.test(error.message) || error.statusCode === 409
                 ? error.message
                 : 'An error occurred while approving the order. Please try again.';
             req.flash('error', message);
@@ -1420,26 +1421,17 @@ exports.requestFormula = async (req, res) => {
         res.redirect('/dashboard/ppic');
     } catch (error) {
         console.error('Error requesting formula:', error);
-        res.status(400).send(error);
+        res.status(400).send('Something went wrong. Please try again.');
     }
 };
 
-exports.processOrder = async (req, res) => {
-    const { id } = req.params;
-
-    try {
-        const order = await Order.findByPk(id);
-        if (!order) {
-            return res.status(404).send({ error: 'Order not found' });
-        }
-
-        order.status = 'Processing';
-        await order.save();
-        res.redirect('/dashboard/ppic');
-    } catch (error) {
-        res.status(400).send(error);
-    }
-};
+// REMOVED: processOrder.
+//
+// It set an order to 'Processing', a status no dashboard queries: the PPIC board lists
+// [Pending, On Production, Production Completed] and the Finance table lists
+// [Approved, Paid, Partially Delivered]. An order pushed there disappeared from every role
+// with no way back. The route was not referenced by any view either, so it was purely a way
+// to lose an order. ORDER_STATUS.PROCESSING has been dropped from utils/statuses.js too.
 
 exports.handlePPICRework = async (req, res) => {
     try {
@@ -1453,7 +1445,7 @@ exports.handlePPICRework = async (req, res) => {
         res.redirect('/dashboard/ppic');
     } catch (error) {
         console.error('Error updating complain item status:', error);
-        res.status(400).send(error);
+        res.status(400).send('Something went wrong. Please try again.');
     }
 };
 
@@ -1463,14 +1455,30 @@ exports.declineOrder = async (req, res) => {
     try {
         const order = await Order.findByPk(id);
         if (!order) {
-            return res.status(404).send({ error: 'Order not found' });
+            req.flash('error', 'Order not found.');
+            return res.redirect('/dashboard/ppic');
         }
 
-        order.status = 'Declined';
+        // Guard the transition. This used to write 'Declined' blindly, so an order that had
+        // already been produced, invoiced and shipped could be declined — stock and the
+        // Outbound ledger stayed deducted while the order claimed it was never accepted.
+        try {
+            assertOrderTransition(order.status, ORDER_STATUS.DECLINED);
+        } catch (e) {
+            req.flash('error',
+                `Order ${order.sonumber} is '${order.status}' and can no longer be declined. ` +
+                `Goods have already been allocated or shipped — raise a complaint instead.`);
+            return res.redirect('/dashboard/ppic');
+        }
+
+        order.status = ORDER_STATUS.DECLINED;
         await order.save();
+        req.flash('success', `Order ${order.sonumber} declined.`);
         res.redirect('/dashboard/ppic');
     } catch (error) {
-        res.status(400).send(error);
+        console.error('Error declining order:', error);
+        req.flash('error', 'Could not decline this order.');
+        res.redirect('/dashboard/ppic');
     }
 };
 
@@ -1691,7 +1699,8 @@ exports.getApprovedOrders = async (req, res) => {
             path: '/dashboard/finance'
         });
     } catch (error) {
-        res.status(400).send(error);
+        console.error('Request failed:', error);
+        res.status(400).send('Something went wrong. Please try again.');
     }
 };
 
@@ -2073,7 +2082,7 @@ exports.printInvoice = async (req, res) => {
         await order.save();
     } catch (error) {
         console.error('Error generating invoice:', error);
-        res.status(400).send(error);
+        res.status(400).send('Something went wrong. Please try again.');
     }
 };
 
@@ -2081,17 +2090,32 @@ exports.deliverOrder = async (req, res) => {
     const orderId = req.params.id;
 
     try {
-        // Update the order status to "Delivered"
-        await Order.update(
-            { status: 'Delivered' },
-            { where: { id: orderId } }
-        );
+        const order = await Order.findByPk(orderId);
+        if (!order) {
+            req.flash('error', 'Order not found.');
+            return res.redirect('/dashboard/marketing');
+        }
 
-        // Redirect back to the marketing dashboard or wherever you'd like
+        // Marketing closes the order once the customer confirms receipt, which is only
+        // meaningful for an order that is actually out for delivery. Writing 'Delivered'
+        // unconditionally let an order skip straight past production and shipping.
+        try {
+            assertOrderTransition(order.status, ORDER_STATUS.DELIVERED);
+        } catch (e) {
+            req.flash('error',
+                `Order ${order.sonumber} is '${order.status}'. It can only be marked Delivered ` +
+                `once the Product Warehouse has shipped it (status 'On Delivery').`);
+            return res.redirect('/dashboard/marketing');
+        }
+
+        await order.update({ status: ORDER_STATUS.DELIVERED });
+
+        req.flash('success', `Order ${order.sonumber} marked as delivered.`);
         res.redirect('/dashboard/marketing');
     } catch (error) {
         console.error('Error delivering order:', error);
-        res.status(500).send('Internal Server Error');
+        req.flash('error', 'Could not mark this order as delivered.');
+        res.redirect('/dashboard/marketing');
     }
 };
 
@@ -2115,118 +2139,12 @@ exports.updateSONumber = async (req, res) => {
     }
 };
 
-exports.deliverRemaining = async (req, res) => {
-    const { id } = req.params;
-    const { sentQuantity } = req.body;
-
-    try {
-        // Find the order item with its relations
-        const orderItem = await OrderItem.findByPk(id, {
-            include: [
-                {
-                    model: Product,
-                },
-                {
-                    model: Packaging,
-                },
-                {
-                    model: Order,
-                }
-            ]
-        });
-
-        if (!orderItem) {
-            req.flash('error', 'Order item not found');
-            return res.redirect('/dashboard/undelivered-orders');
-        }
-
-        // Validate sent quantity
-        const remainingQuantity = orderItem.unit - orderItem.sentQuantity;
-        const newSentQuantity = parseInt(sentQuantity, 10);
-
-        if (isNaN(newSentQuantity) || newSentQuantity <= 0 || newSentQuantity > remainingQuantity) {
-            req.flash('error', 'Invalid sent quantity');
-            return res.redirect('/dashboard/undelivered-orders');
-        }
-
-        // Calculate product quantity based on packaging volume
-        const productQuantityPerUnit = orderItem.quantity / orderItem.unit;
-        const sentProductQuantity = productQuantityPerUnit * newSentQuantity;
-
-        // Convert to KG for stock update if the order is in L
-        const stockUpdateQuantity = orderItem.satuan === 'L' ? 
-            sentProductQuantity * orderItem.Product.density : 
-            sentProductQuantity;
-
-        // Begin transaction
-        const t = await sequelize.transaction();
-
-        try {
-            // Update product stock
-            await Product.update(
-                { stock: sequelize.literal(`stock - ${stockUpdateQuantity}`) },
-                { 
-                    where: { id: orderItem.productId },
-                    transaction: t 
-                }
-            );
-
-            // Update packaging stock
-            await Packaging.update(
-                { stock: sequelize.literal(`stock - ${newSentQuantity}`) },
-                { 
-                    where: { id: orderItem.packagingId },
-                    transaction: t 
-                }
-            );
-
-            // Update order item's sent quantities
-            await OrderItem.update(
-                {
-                    sentQuantity: sequelize.literal(`sentQuantity + ${sentProductQuantity}`),
-                    sentUnit: sequelize.literal(`sentUnit + ${newSentQuantity}`)
-                },
-                {
-                    where: { id: orderItem.id },
-                    transaction: t
-                }
-            );
-
-            // Check if this completes the order
-            const orderItems = await OrderItem.findAll({
-                where: { orderId: orderItem.orderId },
-                transaction: t
-            });
-
-            const allItemsDelivered = orderItems.every(item => item.sentUnit === item.unit);
-
-            if (allItemsDelivered) {
-                await Order.update(
-                    { status: 'Approved' },
-                    { 
-                        where: { id: orderItem.orderId },
-                        transaction: t 
-                    }
-                );
-            }
-
-            // Commit transaction
-            await t.commit();
-
-            req.flash('success', 'Delivery completed successfully');
-            res.redirect('/dashboard/undelivered-orders');
-        } catch (error) {
-            await t.rollback();
-            console.error('Transaction error:', error);
-            req.flash('error', 'An error occurred while processing the delivery');
-            res.redirect('/dashboard/undelivered-orders');
-        }
-    } catch (error) {
-        console.error('Error processing delivery:', error);
-        req.flash('error', 'An error occurred while processing your request');
-        res.redirect('/dashboard/undelivered-orders');
-    }
-};
+// REMOVED: deliverRemaining (orderController version).
+//
+// Dead code. Only productWarehouseController.deliverRemaining is mounted
+// (POST /productWarehouse/deliver-remaining/:id). This copy would have thrown anyway: it
+// wrote to a `sentUnit` column that does not exist on the OrderItem model, and it mixed
+// packaging units with product volume in the same field.
 
 exports.updateDate = async (req, res) => {
     const { id } = req.params;

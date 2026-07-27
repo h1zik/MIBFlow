@@ -354,6 +354,8 @@
             </h1>
         </div>
 
+        <%- include('../partials/flash') %>
+
         <script id="productsToProduceData" type="application/json"><%- JSON.stringify(productsToProduce).replace(/</g, '\\u003c') %></script>
 
         <% productsToProduce.forEach(product => { %>
@@ -797,9 +799,20 @@
                         }
                     });
 
-                    // Handle packaging - show distribution options for excess volume
+                    // Handle packaging - show distribution options for excess volume.
+                    // Look the hidden baseline input up *within this product's form*: it is
+                    // rendered as name="neededQuantity", so the old global selector
+                    // input[name="products[<id>][neededQuantity]"] matched nothing and the
+                    // TypeError on .value killed the rest of this handler — the packaging
+                    // distribution panel below never appeared.
                     const packagingRows = document.querySelectorAll(`#packagingContainer-${productId} .raw-material-row`);
-                    const originalQuantity = parseFloat(document.querySelector(`input[name="products[${productId}][neededQuantity]"]`).value);
+                    const productForm = this.closest('form');
+                    const neededInput = productForm ? productForm.querySelector('input[name="neededQuantity"]') : null;
+                    const originalQuantity = neededInput ? parseFloat(neededInput.value) : NaN;
+                    if (!neededInput || isNaN(originalQuantity)) {
+                        console.warn(`No baseline quantity found for product ${productId}; skipping packaging distribution.`);
+                        return;
+                    }
                     const productDensity = parseFloat(document.querySelector(`#quantity-${productId}`).closest('.product-card').getAttribute('data-density') || 1);
                     
                     // Calculate volume difference

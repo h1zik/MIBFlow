@@ -9,7 +9,9 @@
     "db:migrate:undo": "sequelize-cli db:migrate:undo",
     "test:ppic": "node tests/ppic.smoke.js",
     "test:notifications": "node tests/notifications.test.js",
-    "test:chat": "node tests/chat.test.js"
+    "test:chat": "node tests/chat.test.js",
+    "test:workflow": "node tests/workflow.seed.js && node tests/workflow.test.js",
+    "test": "npm run test:ppic && npm run test:notifications && npm run test:chat && npm run test:workflow"
   },
   "keywords": [],
   "author": "",

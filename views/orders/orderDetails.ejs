@@ -39,6 +39,7 @@
     <%- include('../partials/sidebar', { userRole: userRole, path: '/orders/details' }) %>
 
     <div class="content content-wide">
+        <%- include('../partials/flash') %>
         <div class="page-header fade-in">
             <div class="page-header__main">
                 <ul class="mib-breadcrumb"><li><a href="javascript:history.back()">Orders</a></li><li>Order #<%= order.id %></li></ul>

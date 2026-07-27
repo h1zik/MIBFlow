@@ -10,8 +10,23 @@ const RawMaterial = require('../models/rawMaterial');
 const PackagingRequest = require('../models/packagingRequest');
 const PackagingRequestVendor = require('../models/packagingRequestVendor');
 const Packaging = require('../models/packaging');
+// `sequelize` here is the LIBRARY (used for fn/col/literal in the aggregate queries below),
+// NOT the connection instance. The through-models below used to be looked up as
+// `sequelize.models.rawmaterialvendor`, which is undefined on the library object and threw —
+// GET /finance/rawMaterialRequests failed with HTTP 400 every single time. Import the
+// through-models directly instead: no registry lookup, no case-sensitivity trap
+// (the model is registered as 'RawMaterialVendor', not 'rawmaterialvendor').
 const sequelize = require('sequelize');
+const db = require('../config/database'); // the connection instance (transactions live here)
+const RawMaterialVendor = require('../models/rawMaterialVendor');
+const PackagingVendor = require('../models/packagingVendor');
 const User = require('../models/user'); // Add User model import
+const {
+    ORDER_STATUS,
+    REQUEST_STATUS,
+    assertOrderTransition,
+    assertVendorPoTransition,
+} = require('../utils/statuses');
 
 const getFinanceData = async () => {
     try {
@@ -29,41 +44,53 @@ const getFinanceData = async () => {
             raw: true
         });
 
-        // Get spending from raw materials
+        // Get spending from raw materials.
+        //
+        // The date column MUST be qualified. A bare col('createdAt') is ambiguous once the
+        // RawMaterialRequest join is added (both tables have one), so MySQL rejected the whole
+        // query with "Column 'createdAt' in field list is ambiguous" on every Finance page
+        // load. getFinanceData swallows its own errors and returns empty arrays, so this was
+        // invisible — the dashboard's charts are currently built client-side from the
+        // all* arrays, which is why nobody noticed the aggregate never worked.
+        const rmDate = sequelize.fn('DATE', sequelize.col('RawMaterialRequestVendor.createdAt'));
         const rawMaterialSpending = await RawMaterialRequestVendor.findAll({
             where: {
                 status: 'Paid'
             },
             include: [{
                 model: RawMaterialRequest,
-                include: [RawMaterial],
-                attributes: []
+                // `attributes: []` on BOTH levels: the join is still needed for the price, but
+                // any selected column would land in the SELECT list without being in GROUP BY,
+                // which MySQL's ONLY_FULL_GROUP_BY (on by default since 5.7) rejects.
+                attributes: [],
+                include: [{ model: RawMaterial, attributes: [] }]
             }],
             attributes: [
-                [sequelize.fn('DATE', sequelize.col('createdAt')), 'date'],
-                [sequelize.literal('SUM(splitQuantity * RawMaterialRequest.RawMaterial.price)'), 'total']
+                [rmDate, 'date'],
+                [sequelize.literal('SUM(`RawMaterialRequestVendor`.`splitQuantity` * `RawMaterialRequest->RawMaterial`.`price`)'), 'total']
             ],
-            group: [sequelize.fn('DATE', sequelize.col('createdAt'))],
-            order: [[sequelize.fn('DATE', sequelize.col('createdAt')), 'ASC']],
+            group: [rmDate],
+            order: [[rmDate, 'ASC']],
             raw: true
         });
 
-        // Get spending from packaging
+        // Get spending from packaging (same qualification applies)
+        const pkgDate = sequelize.fn('DATE', sequelize.col('PackagingRequestVendor.createdAt'));
         const packagingSpending = await PackagingRequestVendor.findAll({
             where: {
                 status: 'Paid'
             },
             include: [{
                 model: PackagingRequest,
-                include: [Packaging],
-                attributes: []
+                attributes: [],
+                include: [{ model: Packaging, attributes: [] }]
             }],
             attributes: [
-                [sequelize.fn('DATE', sequelize.col('createdAt')), 'date'],
-                [sequelize.literal('SUM(splitQuantity * PackagingRequest.Packaging.price)'), 'total']
+                [pkgDate, 'date'],
+                [sequelize.literal('SUM(`PackagingRequestVendor`.`splitQuantity` * `PackagingRequest->Packaging`.`price`)'), 'total']
             ],
-            group: [sequelize.fn('DATE', sequelize.col('createdAt'))],
-            order: [[sequelize.fn('DATE', sequelize.col('createdAt')), 'ASC']],
+            group: [pkgDate],
+            order: [[pkgDate, 'ASC']],
             raw: true
         });
 
@@ -90,7 +117,10 @@ const getFinanceData = async () => {
             spending
         };
     } catch (error) {
-        console.error('Error getting finance data:', error);
+        // Loud on purpose: a swallowed error here reads as "no spending" rather than
+        // "the query is broken", which is exactly how the ambiguous-column bug above
+        // survived unnoticed.
+        console.error('Finance income/spending aggregate failed (income & spending will be empty):', error);
         return { income: [], spending: [] };
     }
 };
@@ -110,7 +140,7 @@ exports.getFinanceRawMaterialRequests = async (req, res) => {
                         include: [{
                             model: Vendor,
                             through: {
-                                model: sequelize.models.rawmaterialvendor,
+                                model: RawMaterialVendor,
                                 attributes: ['price']
                             }
                         }]
@@ -132,7 +162,7 @@ exports.getFinanceRawMaterialRequests = async (req, res) => {
                         include: [{
                             model: Vendor,
                             through: {
-                                model: sequelize.models.packagingvendor,
+                                model: PackagingVendor,
                                 attributes: ['price']
                             }
                         }]
@@ -189,7 +219,7 @@ exports.getFinanceRawMaterialRequests = async (req, res) => {
         });
     } catch (error) {
         console.error('Error fetching requests for finance:', error);
-        res.status(400).send(error);
+        res.status(400).send('Something went wrong. Please try again.');
     }
 };
 
@@ -205,7 +235,13 @@ exports.approveRawMaterialRequest = async (req, res) => {
             return res.status(404).json({ success: false, message: 'Raw material request not found' });
         }
 
-        request.status = 'Approved';
+        try {
+            assertVendorPoTransition(request.status, REQUEST_STATUS.APPROVED);
+        } catch (e) {
+            return res.status(e.statusCode || 409).json({ success: false, message: e.message });
+        }
+
+        request.status = REQUEST_STATUS.APPROVED;
         await request.save();
 
         // Generate new actions HTML based on payment type
@@ -250,7 +286,13 @@ exports.declineRawMaterialRequest = async (req, res) => {
             return res.status(404).json({ success: false, message: 'Raw material request not found' });
         }
 
-        request.status = 'Declined';
+        try {
+            assertVendorPoTransition(request.status, REQUEST_STATUS.DECLINED);
+        } catch (e) {
+            return res.status(e.statusCode || 409).json({ success: false, message: e.message });
+        }
+
+        request.status = REQUEST_STATUS.DECLINED;
         await request.save();
 
         res.json({ 
@@ -275,7 +317,19 @@ exports.payRawMaterialRequest = async (req, res) => {
             return res.status(404).json({ success: false, message: 'Request not found' });
         }
 
-        requestVendor.status = 'Paid';
+        // A vendor PO must be Approved before it can be paid. This was only enforced by
+        // which button the UI happened to render, so a direct POST could pay an
+        // unapproved PO.
+        try {
+            assertVendorPoTransition(requestVendor.status, REQUEST_STATUS.PAID);
+        } catch (e) {
+            return res.status(e.statusCode || 409).json({
+                success: false,
+                message: `${e.message} PO harus disetujui (Approved) lebih dulu sebelum dibayar.`
+            });
+        }
+
+        requestVendor.status = REQUEST_STATUS.PAID;
         await requestVendor.save();
 
         const newActions = `
@@ -298,6 +352,10 @@ exports.payRawMaterialRequest = async (req, res) => {
     }
 };
 
+// An order is on deferred terms when its payment type is TOP<n> ("bayar n hari setelah
+// kirim"). Those orders are legitimately shipped before payment; CBD/DP orders are not.
+const isDeferredPayment = (order) => !!(order.paymentType && order.paymentType.startsWith('TOP'));
+
 exports.markAsPaid = async (req, res) => {
     const { orderId } = req.params;
 
@@ -307,22 +365,37 @@ exports.markAsPaid = async (req, res) => {
             return res.status(404).json({ success: false, message: 'Order not found' });
         }
 
-        // Mark the order as paid
-        order.status = 'Paid';
-        await order.save();
+        // Record the payment on `isPaid` unconditionally — that flag is the real
+        // "has the customer paid?" fact and is what the order-history page reads.
+        //
+        // Only move the *workflow* status to 'Paid' while the order is still waiting to
+        // ship. Writing it blindly used to drag a 'Ready to Deliver' order backwards, and
+        // because the Product Warehouse queue only lists 'Ready to Deliver', the order
+        // vanished from the warehouse until Finance clicked Proceed Delivery a second time.
+        // This matters most for TOP orders, which are paid *after* they ship.
+        const canStillMoveToPaid = [ORDER_STATUS.APPROVED, ORDER_STATUS.PARTIALLY_DELIVERED]
+            .includes(order.status);
 
-        const newActions = `
+        await order.update({
+            isPaid: true,
+            ...(canStillMoveToPaid ? { status: ORDER_STATUS.PAID } : {}),
+        });
+
+        const newActions = order.status === ORDER_STATUS.PAID
+            ? `
             <div class="action-buttons">
                 <button class="btn btn-primary proceed-delivery-btn" data-id="${order.id}">
                     <i class="bi bi-truck"></i>
                     Proceed Delivery
                 </button>
             </div>
-        `;
+        `
+            : '<div class="action-buttons"></div>';
 
-        res.json({ 
+        res.json({
             success: true,
-            status: 'Paid',
+            status: order.status,
+            isPaid: true,
             newActions
         });
     } catch (error) {
@@ -333,50 +406,75 @@ exports.markAsPaid = async (req, res) => {
 
 exports.proceedDelivery = async (req, res) => {
     const { orderId } = req.params;
+    const transaction = await db.transaction();
 
     try {
         const order = await Order.findByPk(orderId, {
             include: [{
                 model: OrderItem,
                 as: 'OrderItems'
-            }]
+            }],
+            transaction
         });
 
         if (!order) {
+            await transaction.rollback();
             return res.status(404).json({ success: false, message: 'Order not found' });
+        }
+
+        // Guard the transition instead of writing the status blindly.
+        try {
+            assertOrderTransition(order.status, ORDER_STATUS.READY_TO_DELIVER);
+        } catch (e) {
+            await transaction.rollback();
+            return res.status(e.statusCode || 409).json({ success: false, message: e.message });
+        }
+
+        // Payment gate. TOP orders ship first and are invoiced on terms, so they may
+        // proceed straight from 'Approved'. Everything else (CBD, DP) must be settled
+        // first — previously any order could be pushed to the warehouse unpaid.
+        if (!isDeferredPayment(order) && !order.isPaid && order.status !== ORDER_STATUS.PAID) {
+            await transaction.rollback();
+            return res.status(409).json({
+                success: false,
+                message: `Order ini bertipe pembayaran ${order.paymentType || '-'} (bukan TOP), ` +
+                    `jadi harus ditandai Paid lebih dulu sebelum dikirim ke gudang.`
+            });
         }
 
         // Update invoicedQuantity for each OrderItem
         for (const orderItem of order.OrderItems) {
             await OrderItem.update(
                 { invoicedQuantity: orderItem.sentQuantity },
-                { where: { id: orderItem.id } }
+                { where: { id: orderItem.id }, transaction }
             );
         }
 
         // Change order status to "Ready to Deliver"
-        order.status = 'Ready to Deliver';
-        await order.save();
+        await order.update({ status: ORDER_STATUS.READY_TO_DELIVER }, { transaction });
+
+        await transaction.commit();
 
         // Send notification to product warehouse
         req.app.locals.sendNotification({
             type: 'newDeliveryOrder',
             sonumber: order.sonumber,
             customerName: order.customerName,
-            status: 'Ready to Deliver',
+            status: ORDER_STATUS.READY_TO_DELIVER,
             audio: 'product.mp3'
         });
 
         // No more actions needed after proceeding to delivery
         const newActions = '<div class="action-buttons"></div>';
 
-        res.json({ 
+        res.json({
             success: true,
-            status: 'Ready to Deliver',
+            status: ORDER_STATUS.READY_TO_DELIVER,
             newActions
         });
 
     } catch (error) {
+        if (!transaction.finished) await transaction.rollback();
         console.error('Error proceeding delivery:', error);
         res.status(500).json({ success: false, message: 'Error proceeding delivery' });
     }
@@ -394,7 +492,13 @@ exports.approvePackaging = async (req, res) => {
             return res.status(404).json({ success: false, message: 'Packaging request vendor not found' });
         }
 
-        request.status = 'Approved';
+        try {
+            assertVendorPoTransition(request.status, REQUEST_STATUS.APPROVED);
+        } catch (e) {
+            return res.status(e.statusCode || 409).json({ success: false, message: e.message });
+        }
+
+        request.status = REQUEST_STATUS.APPROVED;
         await request.save();
 
         // Generate new actions HTML based on payment type
@@ -439,7 +543,13 @@ exports.declinePackaging = async (req, res) => {
             return res.status(404).json({ success: false, message: 'Packaging request vendor not found' });
         }
 
-        request.status = 'Declined';
+        try {
+            assertVendorPoTransition(request.status, REQUEST_STATUS.DECLINED);
+        } catch (e) {
+            return res.status(e.statusCode || 409).json({ success: false, message: e.message });
+        }
+
+        request.status = REQUEST_STATUS.DECLINED;
         await request.save();
 
         res.json({ 
@@ -464,7 +574,17 @@ exports.payPackaging = async (req, res) => {
             return res.status(404).json({ success: false, message: 'Request not found' });
         }
 
-        request.status = 'Paid';
+        // Must be Approved before it can be paid (see payRawMaterialRequest).
+        try {
+            assertVendorPoTransition(request.status, REQUEST_STATUS.PAID);
+        } catch (e) {
+            return res.status(e.statusCode || 409).json({
+                success: false,
+                message: `${e.message} PO harus disetujui (Approved) lebih dulu sebelum dibayar.`
+            });
+        }
+
+        request.status = REQUEST_STATUS.PAID;
         await request.save();
 
         const newActions = `
@@ -476,9 +596,9 @@ exports.payPackaging = async (req, res) => {
             </div>
         `;
 
-        res.json({ 
-            success: true, 
-            status: 'Paid',
+        res.json({
+            success: true,
+            status: REQUEST_STATUS.PAID,
             newActions
         });
     } catch (error) {
@@ -498,12 +618,29 @@ exports.deliverPackaging = async (req, res) => {
             return res.status(404).json({ success: false, message: 'Packaging request vendor not found' });
         }
 
+        // CBD/DP POs must be paid before the vendor ships; TOP POs ship on terms.
+        try {
+            assertVendorPoTransition(request.status, 'On Delivery');
+        } catch (e) {
+            return res.status(e.statusCode || 409).json({ success: false, message: e.message });
+        }
+        if (!request.paymentType || !request.paymentType.startsWith('TOP')) {
+            if (request.status !== REQUEST_STATUS.PAID) {
+                return res.status(409).json({
+                    success: false,
+                    message: `PO ini bertipe pembayaran ${request.paymentType || '-'} (bukan TOP), jadi harus dibayar lebih dulu.`
+                });
+            }
+        }
+
         let paymentDueDate = null;
 
         if (request.paymentType && request.paymentType.startsWith('TOP')) {
-            const days = parseInt(request.paymentType.replace('TOP', ''));
-            paymentDueDate = new Date();
-            paymentDueDate.setDate(paymentDueDate.getDate() + days);
+            const days = parseInt(request.paymentType.replace('TOP', ''), 10);
+            if (Number.isFinite(days)) {
+                paymentDueDate = new Date();
+                paymentDueDate.setDate(paymentDueDate.getDate() + days);
+            }
         }
 
         request.status = 'On Delivery';
@@ -562,12 +699,30 @@ exports.deliverRawMaterial = async (req, res) => {
             return res.status(404).json({ success: false, message: 'Raw material request vendor not found' });
         }
 
+        // CBD/DP POs must be paid before the vendor ships; TOP POs ship on terms.
+        try {
+            assertVendorPoTransition(rawMaterialRequestVendor.status, 'On Delivery');
+        } catch (e) {
+            return res.status(e.statusCode || 409).json({ success: false, message: e.message });
+        }
+        const pt = rawMaterialRequestVendor.paymentType;
+        if (!pt || !pt.startsWith('TOP')) {
+            if (rawMaterialRequestVendor.status !== REQUEST_STATUS.PAID) {
+                return res.status(409).json({
+                    success: false,
+                    message: `PO ini bertipe pembayaran ${pt || '-'} (bukan TOP), jadi harus dibayar lebih dulu.`
+                });
+            }
+        }
+
         let paymentDueDate = null;
 
-        if (rawMaterialRequestVendor.paymentType && rawMaterialRequestVendor.paymentType.startsWith('TOP')) {
-            const days = parseInt(rawMaterialRequestVendor.paymentType.replace('TOP', ''));
-            paymentDueDate = new Date();
-            paymentDueDate.setDate(paymentDueDate.getDate() + days);
+        if (pt && pt.startsWith('TOP')) {
+            const days = parseInt(pt.replace('TOP', ''), 10);
+            if (Number.isFinite(days)) {
+                paymentDueDate = new Date();
+                paymentDueDate.setDate(paymentDueDate.getDate() + days);
+            }
         }
 
         rawMaterialRequestVendor.status = 'On Delivery';

@@ -60,6 +60,11 @@ const AUDIENCE = {
     ppicRework: ['PPIC'],
     ppicRawMaterials: ['PPIC'],
     productCheckQCStatus: ['PPIC'],
+    // Sibling of productCheckQCStatus, fired when a partially-rejected product check is
+    // closed and the reject quantity has been written off stock. It was the only emitted
+    // type with no entry here, so it fell through to the broadcast fallback and every
+    // logged-in role received it.
+    productCheckCompleted: ['PPIC'],
     // Finance
     newFinanceRawMaterial: ['Finance'],
     newFinanceOrder: ['Finance'],

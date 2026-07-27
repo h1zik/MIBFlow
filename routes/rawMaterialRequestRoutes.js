@@ -1,14 +1,15 @@
 const express = require('express');
 const { authenticate, authorize } = require('../middleware/authMiddleware');
-const { requestRawMaterialForm, requestRawMaterial, getRawMaterialRequestsForPpic, assignVendor, forwardRawMaterialRequestToFinance, getPaidRawMaterialRequests, updateRawMaterialStock, testToQC, markAsReceived, receivedFailedMaterial, getCompletedRawMaterialRequests, createRawMaterialRequest, submitSplitQuantities, markRequestAsCompleted, updatePoNumber} = require('../controllers/rawMaterialRequestController');
+const { requestRawMaterialForm, requestRawMaterial, getRawMaterialRequestsForPpic, getPaidRawMaterialRequests, updateRawMaterialStock, testToQC, markAsReceived, receivedFailedMaterial, getCompletedRawMaterialRequests, createRawMaterialRequest, submitSplitQuantities, markRequestAsCompleted, updatePoNumber} = require('../controllers/rawMaterialRequestController');
 
 const router = express.Router();
 
 router.get('/requestRawMaterial', authenticate, authorize(['PPIC']), requestRawMaterialForm);
 router.post('/requestRawMaterial', authenticate, authorize(['PPIC']), requestRawMaterial);
 router.get('/dashboard/ppic', authenticate, authorize(['PPIC']), getRawMaterialRequestsForPpic);
-router.post('/ppic/assignVendor/:id', authenticate, authorize(['Purchase']), assignVendor);
-router.post('/ppic/forwardToFinance/:id', authenticate, authorize(['Purchase']), forwardRawMaterialRequestToFinance);
+// Removed: POST /ppic/assignVendor/:id and POST /ppic/forwardToFinance/:id — see the note in
+// routes/vendorRoutes.js. Vendor sourcing goes through POST /splitQuantity/:id below, which is
+// the only path that creates the RawMaterialRequestVendor rows Finance reads.
 
 router.get('/dashboard/rawMaterialWarehouse', authenticate, authorize(['Raw Material Warehouse']), getPaidRawMaterialRequests);
 router.post('/updateStock/:id', authenticate, authorize(['Raw Material Warehouse']), updateRawMaterialStock);

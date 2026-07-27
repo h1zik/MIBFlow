@@ -6,6 +6,7 @@ const Inbound = require('../models/inbound');
 const Outbound = require('../models/outbound');
 const sequelize = require('../config/database');
 const { adjustStock } = require('../utils/stock');
+const { COMPLAIN_STATUS, COMPLAIN_PARENT_STATUS } = require('../utils/statuses');
 
 exports.getCreateComplain = async (req, res) => {
     try {
@@ -103,7 +104,12 @@ exports.getScheduleReworkForm = async (req, res) => {
 exports.scheduleRework = async (req, res) => {
     const { startDate, deadlineDate, quantity, tanks, stirSequences } = req.body;
 
-    const transaction = await sequelize.transaction();
+    // NOTE: do NOT open a transaction here. The actual writes below run inside a
+    // managed `sequelize.transaction(async t => ...)` block, which commits/rolls back
+    // on its own. A second transaction opened here was never finished, so every early
+    // return (missing raw material, not enough stock, tank too small) and every error
+    // leaked one pooled connection permanently — a handful of failed rework attempts
+    // exhausted the pool and the whole app stopped serving DB-backed pages.
 
     try {
         // First get all required data without transaction
@@ -124,6 +130,44 @@ exports.scheduleRework = async (req, res) => {
             return res.status(404).send('Complain item not found');
         }
 
+        // Re-render helper so every validation failure below looks the same to the user
+        // instead of leaking a raw Sequelize message.
+        const renderError = async (message) => res.status(400).render('production/scheduleRework', {
+            error: message,
+            complainItem,
+            complainItemsRawMaterials: complainItem.ComplainItemRawMaterials,
+            tanks: await Tank.findAll(),
+            userRole: req.user.role,
+            path: '/production/scheduleRework'
+        });
+
+        // Don't schedule the same rework twice: once ComplainRework rows exist the raw
+        // material has already been consumed, so a re-submit would consume it again.
+        const existingRework = await ComplainRework.count({ where: { complainItemId: complainItem.id } });
+        if (existingRework > 0) {
+            return renderError('This complaint item has already been scheduled for rework.');
+        }
+
+        // Validate the form input. Without this an omitted tank list reaches
+        // Tank.findAll({ where: { id: undefined } }) and surfaces as an opaque
+        // 'WHERE parameter "id" has invalid "undefined" value' error page.
+        const tankIds = Array.isArray(tanks) ? tanks : (tanks != null ? [tanks] : []);
+        if (tankIds.length === 0) {
+            return renderError('Please select at least one tank for the rework.');
+        }
+        const reworkQuantity = parseFloat(quantity);
+        if (!Number.isFinite(reworkQuantity) || reworkQuantity <= 0) {
+            return renderError('Please enter a valid rework quantity.');
+        }
+        if (!startDate || !deadlineDate) {
+            return renderError('Please provide both a start date and a deadline date.');
+        }
+        if (new Date(deadlineDate) < new Date(startDate)) {
+            return renderError('The deadline date cannot be earlier than the start date.');
+        }
+        // stirSequences is indexed per tank below; normalize so a missing value can't throw.
+        const stirSeq = Array.isArray(stirSequences) ? stirSequences : (stirSequences != null ? [stirSequences] : []);
+
         // Get raw materials from complain item
         const rawMaterials = complainItem.ComplainItemRawMaterials.map(cirm => ({
             name: cirm.rawMaterialName,
@@ -137,36 +181,29 @@ exports.scheduleRework = async (req, res) => {
             });
 
             if (!material) {
-                return res.status(400).render('production/scheduleRework', {
-                    error: `Raw material not found: ${rawMaterial.name}`,
-                    complainItem,
-                    complainItemsRawMaterials: complainItem.ComplainItemRawMaterials,
-                    tanks: await Tank.findAll(),
-                    userRole: req.user.role,
-                    path: '/production/scheduleRework'
-                });
+                return renderError(`Raw material not found: ${rawMaterial.name}`);
             }
 
             if (material.stock < rawMaterial.quantity) {
-                return res.status(400).render('production/scheduleRework', {
-                    error: `Not enough stock for raw material: ${rawMaterial.name}`,
-                    complainItem,
-                    complainItemsRawMaterials: complainItem.ComplainItemRawMaterials,
-                    tanks: await Tank.findAll(),
-                    userRole: req.user.role,
-                    path: '/production/scheduleRework'
-                });
+                return renderError(
+                    `Not enough stock for raw material "${rawMaterial.name}": ` +
+                    `need ${rawMaterial.quantity}, have ${material.stock}. ` +
+                    `Ask PPIC to raise a purchase request for this material first.`
+                );
             }
         }
 
         // Validate tank capacity and create rework splits
-        const selectedTanks = await Tank.findAll({ where: { id: tanks } });
+        const selectedTanks = await Tank.findAll({ where: { id: tankIds } });
+        if (selectedTanks.length === 0) {
+            return renderError('The selected tank(s) could not be found.');
+        }
         let totalReworkCapacity = 0;
 
         const reworkSplits = [];
 
         selectedTanks.forEach((tank, index) => {
-            const stirCount = parseInt(stirSequences[index]) || 1;
+            const stirCount = parseInt(stirSeq[index]) || 1;
             const tankCapacity = tank.volume * stirCount;
             totalReworkCapacity += tankCapacity;
 
@@ -179,19 +216,15 @@ exports.scheduleRework = async (req, res) => {
             }
         });
 
-        if (totalReworkCapacity < quantity) {
-            return res.status(400).render('production/scheduleRework', {
-                error: 'Selected tanks do not have enough capacity for the rework quantity',
-                complainItem,
-                complainItemsRawMaterials: complainItem.ComplainItemRawMaterials,
-                tanks: await Tank.findAll(),
-                userRole: req.user.role,
-                path: '/production/scheduleRework'
-            });
+        if (totalReworkCapacity < reworkQuantity) {
+            return renderError(
+                `Selected tanks hold ${totalReworkCapacity}L in total, which is not enough for ` +
+                `the rework quantity of ${reworkQuantity}. Select a larger tank or add more stir sequences.`
+            );
         }
 
         // Start transaction only for database modifications
-        let remainingQuantity = quantity;
+        let remainingQuantity = reworkQuantity;
 
         // Start transaction for database modifications
         await sequelize.transaction(async (t) => {
@@ -229,9 +262,10 @@ exports.scheduleRework = async (req, res) => {
                     });
                     
                     if (material) {
-                        const proportionalQuantity = (cirm.quantity / quantity) * actualQuantity;
-                        material.stock -= proportionalQuantity;
-                        await material.save({ transaction: t });
+                        const proportionalQuantity = (cirm.quantity / reworkQuantity) * actualQuantity;
+                        // Go through the central helper so the stock can never go negative
+                        // and the rounding matches every other stock mutation.
+                        await adjustStock(RawMaterial, material.id, -proportionalQuantity, { transaction: t });
 
                         // Create outbound record for raw material usage
                         await Outbound.create({
@@ -283,66 +317,103 @@ exports.scheduleRework = async (req, res) => {
 };
 
 exports.createComplain = async (req, res) => {
+    // One transaction for the whole complaint. Previously each item was written
+    // independently, so a product that could not be found halfway through left a
+    // half-built complaint committed behind the 500.
+    const transaction = await sequelize.transaction();
+
     try {
         const { orderId, sonumber, customerName, items } = req.body;
+
+        if (!Array.isArray(items) || items.length === 0) {
+            await transaction.rollback();
+            return res.status(400).json({ success: false, message: 'A complaint needs at least one item.' });
+        }
+
+        // Validate every item up front so nothing is written for a bad payload.
+        const resolved = [];
+        for (const item of items) {
+            const quantityRejected = parseFloat(item.quantityRejected);
+            if (!Number.isFinite(quantityRejected) || quantityRejected <= 0) {
+                await transaction.rollback();
+                return res.status(400).json({
+                    success: false,
+                    message: `Rejected quantity for "${item.product}" must be a positive number.`
+                });
+            }
+            const product = await Product.findOne({ where: { name: item.product }, transaction });
+            if (!product) {
+                await transaction.rollback();
+                return res.status(400).json({ success: false, message: `Product not found: ${item.product}` });
+            }
+            resolved.push({ product, quantityRejected, notes: item.notes });
+        }
 
         // Create the complain
         const complain = await Complain.create({
             orderId,
             sonumber,
             customerName,
-            status: 'Open'
-        });
+            status: COMPLAIN_PARENT_STATUS.OPEN
+        }, { transaction });
 
-        // Create complain items
-        if (Array.isArray(items)) {
-            for (const item of items) {
-                // Find the product first
-                const product = await Product.findOne({
-                    where: { name: item.product }
-                });
+        for (const { product, quantityRejected, notes } of resolved) {
+            await ComplainItem.create({
+                complainId: complain.id,
+                productId: product.id,
+                product: product.name,
+                quantityRejected,
+                notes
+            }, { transaction });
 
-                if (!product) {
-                    throw new Error(`Product not found: ${item.product}`);
-                }
-
-                const complainItem = await ComplainItem.create({
-                    complainId: complain.id,
-                    productId: product.id,
-                    product: item.product,
-                    quantityRejected: item.quantityRejected,
-                    notes: item.notes
-                });
-
-                // Create inbound record for the rejected quantity (negative since it's a return)
-                await Inbound.create({
-                    date: new Date(),
-                    poSoNumber: sonumber,
-                    batchNumber: 'N/A', // No batch number for returns
-                    item: item.product,
-                    vendor: customerName,
-                    quantity: item.quantityRejected, // Negative quantity since it's a return
-                    expiredDate: new Date(new Date().setFullYear(new Date().getFullYear() + 2)),
-                    type: 'Product',
-                    reason: 'Complain',
-                    notes: item.notes || 'Return from customer'
-                });
-            }
+            // Deliberately NOT added to Product.stock.
+            //
+            // Product.stock is the sellable pool that PPIC allocates from when approving
+            // orders, and returned goods are rejected material awaiting QC and rework —
+            // booking them in would let a defective batch be allocated to a new customer.
+            // They only become sellable stock when the rework passes QC, which is where
+            // complainController.updateStock adds the reworked output (and
+            // productWarehouseController.deliverRework takes it out again on redelivery),
+            // so the two sides balance across the cycle.
+            //
+            // The Inbound row is therefore a movement record for the physical return, not a
+            // stock increase. It is labelled as such so the report cannot be mistaken for
+            // sellable arrivals — previously the row carried a bare positive quantity next
+            // to a comment claiming it was negative, and nothing said stock was untouched.
+            await Inbound.create({
+                date: new Date(),
+                poSoNumber: sonumber,
+                batchNumber: 'N/A', // No batch number for returns
+                item: product.name,
+                vendor: customerName,
+                quantity: quantityRejected,
+                expiredDate: new Date(new Date().setFullYear(new Date().getFullYear() + 2)),
+                type: 'Product',
+                reason: 'Complain',
+                notes: `RETUR CUSTOMER (belum masuk stok jual — menunggu QC/rework). ${notes || ''}`.trim()
+            }, { transaction });
         }
 
-        // Send notification to product warehouse
-        req.app.locals.sendNotification({
-            type: 'newComplain',
-            sonumber: sonumber,
-            customerName: customerName,
-            status: 'Open',
-            audio: 'product.mp3'
-        });
+        await transaction.commit();
+
+        // Notify only after the complaint is safely committed.
+        try {
+            req.app.locals.sendNotification({
+                type: 'newComplain',
+                sonumber: sonumber,
+                customerName: customerName,
+                status: COMPLAIN_STATUS.OPEN,
+                audio: 'product.mp3'
+            });
+        } catch (notifyErr) {
+            console.error('Complaint committed but notification failed:', notifyErr);
+        }
 
         res.json({ success: true, message: 'Complain created successfully' });
     } catch (error) {
+        if (!transaction.finished) await transaction.rollback();
         console.error('Error creating complain:', error);
-        res.status(500).json({ success: false, message: 'Error creating complain' });
+        res.status(500).json({ success: false, message: error.message || 'Error creating complain' });
     }
 };
 
@@ -811,21 +882,45 @@ exports.completeComplain = async (req, res) => {
             transaction
         });
 
-        // Check if all items are delivered
-        const allDelivered = complainItems.every(item => item.status === 'Delivered');
-        if (!allDelivered) {
+        // A complaint with NO items must not close. `[].every()` is true, so an empty
+        // complaint used to be accepted as Completed.
+        if (complainItems.length === 0) {
             await transaction.rollback();
-            if (wantsJson) return res.status(400).json({ success: false, message: 'Cannot complete complain. Not all items are delivered.' });
-            return res.status(400).send('Cannot complete complain. Not all items are delivered.');
+            const message = 'Cannot complete this complaint: it has no items.';
+            if (wantsJson) return res.status(400).json({ success: false, message });
+            return res.status(400).send(message);
         }
 
-        // Update only the ComplainItem status to Completed
+        // Check if all items are resolved — delivered back to the customer, or written off
+        // as quarantined/rejected by QC.
+        const RESOLVED = [COMPLAIN_STATUS.DELIVERED, COMPLAIN_STATUS.QUARANTINED, COMPLAIN_STATUS.REJECTED];
+        const outstanding = complainItems.filter(item => !RESOLVED.includes(item.status));
+        if (outstanding.length > 0) {
+            await transaction.rollback();
+            const message = `Cannot complete this complaint: ${outstanding.length} of ${complainItems.length} items are not resolved yet ` +
+                `(${outstanding.map(i => i.status).join(', ')}).`;
+            if (wantsJson) return res.status(400).json({ success: false, message });
+            return res.status(400).send(message);
+        }
+
         await ComplainItem.update(
-            { status: 'Completed' },
-            { 
+            { status: COMPLAIN_STATUS.COMPLETED },
+            {
                 where: { complainId },
                 transaction
             }
+        );
+
+        // Close the parent Complain too. Only the items were updated before, so
+        // views/complain/list.ejs — which renders Complain.status — showed every finished
+        // complaint as still 'Open', with no way to tell open from closed.
+        //
+        // NOTE the different vocabulary: Complains.status is an
+        // ENUM('Open','In Progress','Scheduled','Resolved','Closed'), so the item's
+        // 'Completed' is NOT a legal value here — writing it fails at the database.
+        await Complain.update(
+            { status: COMPLAIN_PARENT_STATUS.CLOSED },
+            { where: { id: complainId }, transaction }
         );
 
         await transaction.commit();

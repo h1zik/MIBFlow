@@ -48,7 +48,8 @@ exports.getRawMaterialStock = async (req, res) => {
             path: '/rawMaterials/rawMaterialStock'
         });
     } catch (error) {
-        res.status(400).send(error);
+        console.error('Request failed:', error);
+        res.status(400).send('Something went wrong. Please try again.');
     }
 };
 

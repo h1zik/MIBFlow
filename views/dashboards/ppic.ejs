@@ -1002,7 +1002,10 @@
                                 <div class="mb-3">
                                     <label class="form-label"><%= item.Product.name %> in <%= item.Packaging.name %> (<%= item.Packaging.volume %> <%= item.satuan %>)</label>
                                     <div class="input-group">
-                                        <input type="number" class="form-control" name="sentQuantities[<%= index %>]" placeholder="Enter number of packaging units" max="<%= item.unit %>" required>
+                                        <%# Keyed by OrderItem id, not the loop index: pairing by position relied on this
+                                            query and approveOrder's query returning rows in the same order, and neither
+                                            specified an ORDER BY. A mismatch deducted the wrong product's stock. %>
+                                        <input type="number" class="form-control" name="sentQuantities[<%= item.id %>]" placeholder="Enter number of packaging units" min="0" max="<%= item.unit %>" required>
                                         <span class="input-group-text">units</span>
                                     </div>
                                     <small class="form-text">Total packaging units needed: <%= item.unit %></small>

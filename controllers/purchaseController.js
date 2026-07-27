@@ -575,7 +575,7 @@ exports.setPaymentType = async (req, res) => {
         res.redirect('/dashboard/purchase'); // or wherever you want to redirect after setting the payment type
     } catch (error) {
         console.error('Error setting payment type:', error);
-        res.status(400).send(error);
+        res.status(400).send('Something went wrong. Please try again.');
     }
 };
 

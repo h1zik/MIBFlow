@@ -9,7 +9,12 @@ const User = sequelize.define('User', {
     },
     username: {
         type: DataTypes.STRING,
-        allowNull: false
+        allowNull: false,
+        // Login resolves the account with User.findOne({ where: { username } }), which
+        // returns only the first match. Without this constraint a duplicate username could
+        // be created and the owner of the later account could never log in — their password
+        // was checked against the first account's hash.
+        unique: true
     },
     role: {
         type: DataTypes.STRING,
